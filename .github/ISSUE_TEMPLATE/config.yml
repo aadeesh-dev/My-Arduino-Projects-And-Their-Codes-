@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Browse Project Wiki & Wiring Guides
+    url: https://github.com/aadeesh-dev/My-Arduino-Projects-And-Their-Codes-/wiki
+    about: Check hardware wiring tips, I2C troubleshooting, and library setup in the Wiki!

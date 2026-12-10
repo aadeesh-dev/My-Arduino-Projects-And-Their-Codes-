@@ -1,0 +1,36 @@
+name: Bug Report
+description: Report a compile error, logic bug, or wrong pin mapping in a sketch
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for spotting an issue! Please fill in the details below so we can reproduce and fix it quickly.
+  - type: input
+    id: project
+    attributes:
+      label: Project Name / Path
+      description: Which project folder is affected?
+      placeholder: e.g. projects/02-automation-and-smart-systems/smart_ultrasonic_dustbin
+    validations:
+      required: true
+  - type: input
+    id: board
+    attributes:
+      label: Board Used
+      placeholder: e.g. Arduino Uno, Arduino Nano, NodeMCU ESP8266
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the compile error or unexpected hardware behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error Output / Serial Monitor Logs
+      render: text

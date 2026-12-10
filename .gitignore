@@ -1,0 +1,28 @@
+# macOS & OS clutter
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+.hintrc
+
+# Arduino build artifacts
+build/
+*.hex
+*.elf
+*.bin
+*.eep
+*.map
+*.lst
+*.sym
+*.lss
+
+# Python / tools
+__pycache__/
+*.pyc
+.venv/

@@ -1,0 +1,19 @@
+name: Wiring or Setup Question
+description: Need help connecting a sensor, display, or installing an Arduino library?
+title: "[Help]: "
+labels: ["question"]
+body:
+  - type: input
+    id: project
+    attributes:
+      label: Project Name
+      placeholder: e.g. rfid_door_lock
+    validations:
+      required: true
+  - type: textarea
+    id: wiring
+    attributes:
+      label: How have you wired it and what is happening?
+      description: Share the pins you connected, power source used, and any Serial Monitor output.
+    validations:
+      required: true

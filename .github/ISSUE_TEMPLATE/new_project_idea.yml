@@ -1,0 +1,25 @@
+name: New Project Idea
+description: Suggest a new beginner-friendly Arduino or ESP8266 project
+title: "[Idea]: "
+labels: ["enhancement"]
+body:
+  - type: input
+    id: idea
+    attributes:
+      label: Project Title
+      placeholder: e.g. Ultrasonic Radar with Servo + Processing
+    validations:
+      required: true
+  - type: textarea
+    id: components
+    attributes:
+      label: Sensors & Components
+      placeholder: Arduino Uno, HC-SR04, SG90 Servo...
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: How should it work?
+    validations:
+      required: true
