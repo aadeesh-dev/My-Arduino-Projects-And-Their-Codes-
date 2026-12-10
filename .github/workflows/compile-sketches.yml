@@ -34,7 +34,7 @@ jobs:
 
       - name: Compile all AVR (Arduino Uno) sketches
         run: |
-          for sketch in $(find projects/01-sensors-and-meters projects/02-automation-and-smart-systems projects/03-robotics-and-rf projects/04-displays-and-digital-logic -name "*.ino" | sort); do
+          for sketch in $(find projects/01-sensors projects/02-automation projects/03-robotics-rf projects/04-displays-logic -name "*.ino" | sort); do
             echo "::group::Compiling $sketch"
             arduino-cli compile \
               --fqbn arduino:avr:uno \
@@ -69,7 +69,7 @@ jobs:
 
       - name: Compile all ESP8266 sketches
         run: |
-          for sketch in $(find projects/05-iot-and-esp8266-wifi -name "*.ino" | sort); do
+          for sketch in $(find projects/05-iot-wifi -name "*.ino" | sort); do
             echo "::group::Compiling $sketch"
             arduino-cli compile --fqbn esp8266:esp8266:nodemcuv2 "$sketch"
             echo "::endgroup::"

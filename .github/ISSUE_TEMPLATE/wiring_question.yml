@@ -7,7 +7,7 @@ body:
     id: project
     attributes:
       label: Project Name
-      placeholder: e.g. rfid_door_lock
+      placeholder: e.g. rfid_lock
     validations:
       required: true
   - type: textarea

@@ -19,14 +19,14 @@ Our sketches solve both in two stages:
 ## 2. Schmitt Trigger Hysteresis & Persistence Filtering
 
 Instead of comparing against a single threshold (which causes relay/buzzer chatter when readings hover near the boundary):
-- **Hysteresis (`rain_detection_alarm`):** Turns ON below `300`, turns OFF only above `420` (120-unit deadband).
-- **Time-Qualified Persistence (`automatic_ldr_street_light`, `sunrise_wake_up_alarm`):** Sensor must remain consistently dark/bright for `1.5s–3.0s` before committing a state change.
+- **Hysteresis (`rain_alarm`):** Turns ON below `300`, turns OFF only above `420` (120-unit deadband).
+- **Time-Qualified Persistence (`street_light`, `sunrise_alarm`):** Sensor must remain consistently dark/bright for `1.5s–3.0s` before committing a state change.
 
 ---
 
 ## 3. Non-Blocking Finite State Machines (FSMs)
 
-Using `delay(3000)` freezes the microcontroller so buttons, safety aborts, and sensors stop working. Instead, sketches like `smart_ultrasonic_dustbin`, `automatic_railway_crossing`, `rfid_door_lock`, and `rf_receiver_launcher` use **`millis()`-driven Finite State Machines**:
+Using `delay(3000)` freezes the microcontroller so buttons, safety aborts, and sensors stop working. Instead, sketches like `smart_bin`, `rail_crossing`, `rfid_lock`, and `rf_base` use **`millis()`-driven Finite State Machines**:
 - Pressing **RESET** during a 5-second relay firing cycle aborts **immediately**.
 - Waving your hand while the dustbin lid is closing **instantly reverses** the servo back open.
 
@@ -34,4 +34,4 @@ Using `delay(3000)` freezes the microcontroller so buttons, safety aborts, and s
 
 ## 4. Trapezoidal Slew-Rate Limiting & Deadband Compensation
 
-In `bluetooth_rc_car_l298n`, a `100 Hz` motion loop ramps motor PWM gradually toward the target velocity (`ACCEL_STEP = 14`, `DECEL_STEP = 26` per `10 ms`) and maps non-zero speeds above `MIN_EFFECTIVE_PWM = 65` to overcome motor static friction — preventing L298N current brownouts and wheel slip.
+In `bt_rover_l298n`, a `100 Hz` motion loop ramps motor PWM gradually toward the target velocity (`ACCEL_STEP = 14`, `DECEL_STEP = 26` per `10 ms`) and maps non-zero speeds above `MIN_EFFECTIVE_PWM = 65` to overcome motor static friction — preventing L298N current brownouts and wheel slip.

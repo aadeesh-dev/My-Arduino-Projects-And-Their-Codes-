@@ -11,7 +11,7 @@ Every project lives under `projects/<category>/<project_name>/` and follows stri
 1. **Matching Folder & Sketch Name:**  
    The `.ino` file name **must** exactly match its parent folder name:
    ```text
-   projects/01-sensors-and-meters/my_new_sensor/
+   projects/01-sensors/my_new_sensor/
    ├── my_new_sensor.ino
    └── README.md
    ```
@@ -37,7 +37,7 @@ python3 scripts/check_repo.py
 If you have `arduino-cli` installed:
 
 ```bash
-arduino-cli compile --fqbn arduino:avr:uno --library ./libraries/RFID --library ./libraries/RadioHead projects/01-sensors-and-meters/my_new_sensor/my_new_sensor.ino
+arduino-cli compile --fqbn arduino:avr:uno --library ./libraries/RFID --library ./libraries/RadioHead projects/01-sensors/my_new_sensor/my_new_sensor.ino
 ```
 
 ---

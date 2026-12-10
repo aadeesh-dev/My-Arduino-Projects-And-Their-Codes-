@@ -12,7 +12,7 @@ body:
     attributes:
       label: Project Name / Path
       description: Which project folder is affected?
-      placeholder: e.g. projects/02-automation-and-smart-systems/smart_ultrasonic_dustbin
+      placeholder: e.g. projects/02-automation/smart_bin
     validations:
       required: true
   - type: input

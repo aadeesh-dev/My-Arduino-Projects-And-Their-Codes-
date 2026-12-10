@@ -9,7 +9,7 @@ Welcome to the documentation hub for **Aadeesh Jain's Arduino & ESP8266 Projects
 - **[Wiring Basics & Pinouts](./wiki/Wiring-Basics-and-Pinouts.md)** — Pin mapping tables, common mistakes, 3.3V vs 5V safety, and upload tips
 - **[Control Theory & DSP Guide](./wiki/Control-Theory-and-DSP-Guide.md)** — Median + EMA filtering, Schmitt Trigger hysteresis, Finite State Machines, and 100 Hz motor slew-rate ramping
 - **[Troubleshooting FAQ](./wiki/Troubleshooting-FAQ.md)** — Fast fixes for LCD contrast, HC-05 upload locks, mDNS, and custom libraries
-- **[Browse All Projects on GitHub](https://github.com/aadeesh-dev/My-Arduino-Projects-And-Their-Codes-)**
+- **[Browse All Projects on GitHub](https://github.com/aadeesh-dev/arduino-robotics-lab)**
 
 ---
 

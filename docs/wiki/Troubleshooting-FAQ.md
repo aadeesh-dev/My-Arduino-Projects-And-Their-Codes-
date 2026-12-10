@@ -2,7 +2,7 @@
 
 ### 1. My 16×2 I2C LCD lights up, but shows blank boxes or nothing at all
 - Turn the blue **contrast potentiometer** on the back I2C module clockwise/counter-clockwise until blocks/text appear.
-- Verify your module's I2C address (`0x27` vs `0x3F`) by flashing [`i2c_bus_scanner`](../../projects/01-sensors-and-meters/i2c_bus_scanner/).
+- Verify your module's I2C address (`0x27` vs `0x3F`) by flashing [`i2c_scanner`](../../projects/01-sensors/i2c_scanner/).
 
 ### 2. Upload fails with `avrdude: stk500_recv(): programmer is not responding`
 - If you are using an **HC-05 Bluetooth module** on pins `D0` (`RX`) and `D1` (`TX`), unplug those two jumper wires while uploading, then plug them back in after upload succeeds.
