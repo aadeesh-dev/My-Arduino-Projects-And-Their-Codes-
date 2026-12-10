@@ -1,54 +1,108 @@
 /*
   ==============================================================================
-  PROJECT: ESP8266 Wi-Fi Multi-LED Home Automation Web Server (Siri / Shortcuts Ready)
+  PROJECT: ESP8266 Wi-Fi Home Automation (mDNS + Idempotent REST API + Siri Ready)
   BOARD:   NodeMCU 1.0 (ESP-12E Module) / ESP8266
-  LEVEL:   Beginner-Intermediate
+  LEVEL:   Intermediate IoT REST Controller
   ==============================================================================
 
-  HOW IT WORKS:
-  Hosts a lightweight HTTP web server on your ESP8266 that exposes simple URL
-  endpoints (`/red`, `/green`, `/yellow`) to toggle three LEDs or relays.
-  You can click the buttons in any web browser OR call those exact URLs from
-  Apple Siri Shortcuts ("Get Contents of URL") to trigger lights by voice!
+  ENGINEERING HIGHLIGHTS:
+  - mDNS Hostname (`http://homecontrol.local`): Call endpoints from Apple Siri
+    Shortcuts without worrying about router DHCP IP changes!
+  - Idempotent REST Endpoints + JSON State API:
+      * `GET /api/state`      -> `{"red":false,"green":true,"yellow":false}`
+      * `GET /red`, `/red/on`, `/red/off` (same for `green` and `yellow`)
+      * `GET /all/on`, `/all/off`
+  - Instant `fetch()` Web Dashboard: Updates LED states without page reloads.
 
   WIRING GUIDE (WHERE TO JOIN EACH WIRE):
   ------------------------------------------------------------------------------
   Component Pin            -> Connect To NodeMCU ESP8266 Pin
   ------------------------------------------------------------------------------
-  Red LED (+)              -> D1 (GPIO 5) via a 220 Ohm resistor
-  Red LED (-)              -> GND
-  Green LED (+)            -> D2 (GPIO 4) via a 220 Ohm resistor
-  Green LED (-)            -> GND
-  Yellow LED (+)           -> D3 (GPIO 0) via a 220 Ohm resistor
-  Yellow LED (-)           -> GND
+  Red LED (+) / (-)        -> D1 (GPIO 5, via 220 Ohm) / GND
+  Green LED (+) / (-)      -> D2 (GPIO 4, via 220 Ohm) / GND
+  Yellow LED (+) / (-)     -> D3 (GPIO 0, via 220 Ohm) / GND
   ------------------------------------------------------------------------------
-  Before uploading: Edit `wifi_info.h` (or update ssid/password below) with your
-  Wi-Fi network name and password, then open Serial Monitor at 115200 baud to
-  see the ESP8266's IP address!
 
   REQUIRED LIBRARIES:
-  - ESP8266WiFi & ESP8266WebServer (included with ESP8266 board package).
+  - ESP8266WiFi, ESP8266WebServer, ESP8266mDNS (included with ESP8266 board core).
   ==============================================================================
 */
 
-#include <ESP8266WiFi.h>      // Connects ESP8266 to Wi-Fi
-#include <ESP8266WebServer.h> // Runs an HTTP web server on port 80
-#include "wifi_info.h"        // Stores Wi-Fi SSID, password, and wifi_connect() helper
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <ESP8266mDNS.h>
+#include "wifi_info.h"
 
-// GPIO pin assignments on NodeMCU ESP8266
-const int redPin = D1;    // GPIO 5 - Red LED / Channel 1
-const int greenPin = D2;  // GPIO 4 - Green LED / Channel 2
-const int yellowPin = D3; // GPIO 0 - Yellow LED / Channel 3
+const int redPin = D1;
+const int greenPin = D2;
+const int yellowPin = D3;
 
-// Create HTTP server on port 80
 ESP8266WebServer server(80);
+unsigned long lastWifiCheckAt = 0;
+
+void sendStateJson() {
+  String json = "{";
+  json += "\"red\":" + String(digitalRead(redPin) == HIGH ? "true" : "false") + ",";
+  json += "\"green\":" + String(digitalRead(greenPin) == HIGH ? "true" : "false") + ",";
+  json += "\"yellow\":" + String(digitalRead(yellowPin) == HIGH ? "true" : "false");
+  json += "}";
+  server.send(200, "application/json", json);
+}
+
+void setLed(int pin, int mode) {
+  // mode: -1 = toggle, 0 = OFF, 1 = ON
+  int next = (mode == -1) ? !digitalRead(pin) : mode;
+  digitalWrite(pin, next ? HIGH : LOW);
+  sendStateJson();
+}
+
+void handleRoot() {
+  static const char HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>NodeMCU Smart Home</title>
+  <style>
+    body{font-family:system-ui,sans-serif;background:#111827;color:#f9fafb;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0}
+    .panel{background:#1f2937;padding:28px;border-radius:20px;width:min(360px,92vw);box-shadow:0 20px 40px rgba(0,0,0,.4);text-align:center}
+    .row{display:flex;justify-content:space-between;align-items:center;background:#374151;padding:12px 16px;border-radius:12px;margin:10px 0}
+    button{border:none;border-radius:8px;padding:8px 14px;font-weight:600;cursor:pointer}
+    .on{background:#10b981;color:#fff}.off{background:#6b7280;color:#fff}
+    .all{width:48%;padding:10px;margin-top:8px;background:#3b82f6;color:#fff}
+  </style>
+</head>
+<body>
+  <div class="panel">
+    <h2>Smart Home Lights</h2>
+    <div class="row"><span>Red Channel</span><button id="b-red" onclick="cmd('/red')">--</button></div>
+    <div class="row"><span>Green Channel</span><button id="b-green" onclick="cmd('/green')">--</button></div>
+    <div class="row"><span>Yellow Channel</span><button id="b-yellow" onclick="cmd('/yellow')">--</button></div>
+    <div style="display:flex;justify-content:space-between">
+      <button class="all" onclick="cmd('/all/on')">All ON</button>
+      <button class="all" style="background:#ef4444" onclick="cmd('/all/off')">All OFF</button>
+    </div>
+  </div>
+  <script>
+    function render(s){
+      ['red','green','yellow'].forEach(c=>{
+        const b = document.getElementById('b-'+c);
+        b.textContent = s[c] ? 'ON' : 'OFF';
+        b.className = s[c] ? 'on' : 'off';
+      });
+    }
+    async function cmd(url){ const r = await fetch(url); render(await r.json()); }
+    cmd('/api/state'); setInterval(()=>cmd('/api/state'), 3000);
+  </script>
+</body>
+</html>
+)rawliteral";
+  server.send_P(200, "text/html", HTML);
+}
 
 void setup() {
-  // Start Serial Monitor at 115200 baud so we can read the assigned IP address
   Serial.begin(115200);
-  Serial.println();
-
-  // Configure all 3 LED pins as outputs and start with them OFF
   pinMode(redPin, OUTPUT);
   pinMode(greenPin, OUTPUT);
   pinMode(yellowPin, OUTPUT);
@@ -56,40 +110,44 @@ void setup() {
   digitalWrite(greenPin, LOW);
   digitalWrite(yellowPin, LOW);
 
-  // Connect to Wi-Fi using the helper defined in wifi_info.h
   wifi_connect();
+  if (MDNS.begin("homecontrol")) {
+    Serial.println(F("[mDNS] http://homecontrol.local"));
+  }
 
-  // Register HTTP endpoints (also callable directly from Apple Siri Shortcuts)
   server.on("/", HTTP_GET, handleRoot);
-  server.on("/red", HTTP_GET, []() { handleLED(redPin); });
-  server.on("/green", HTTP_GET, []() { handleLED(greenPin); });
-  server.on("/yellow", HTTP_GET, []() { handleLED(yellowPin); });
+  server.on("/api/state", HTTP_GET, sendStateJson);
 
-  // Start the web server
+  server.on("/red", HTTP_GET, []() { setLed(redPin, -1); });
+  server.on("/red/on", HTTP_GET, []() { setLed(redPin, 1); });
+  server.on("/red/off", HTTP_GET, []() { setLed(redPin, 0); });
+
+  server.on("/green", HTTP_GET, []() { setLed(greenPin, -1); });
+  server.on("/green/on", HTTP_GET, []() { setLed(greenPin, 1); });
+  server.on("/green/off", HTTP_GET, []() { setLed(greenPin, 0); });
+
+  server.on("/yellow", HTTP_GET, []() { setLed(yellowPin, -1); });
+  server.on("/yellow/on", HTTP_GET, []() { setLed(yellowPin, 1); });
+  server.on("/yellow/off", HTTP_GET, []() { setLed(yellowPin, 0); });
+
+  server.on("/all/on", HTTP_GET, []() {
+    digitalWrite(redPin, HIGH); digitalWrite(greenPin, HIGH); digitalWrite(yellowPin, HIGH);
+    sendStateJson();
+  });
+  server.on("/all/off", HTTP_GET, []() {
+    digitalWrite(redPin, LOW); digitalWrite(greenPin, LOW); digitalWrite(yellowPin, LOW);
+    sendStateJson();
+  });
+
   server.begin();
-  Serial.println(F("HTTP server started! Open the IP above in your browser."));
 }
 
 void loop() {
-  // Listen for incoming browser or Siri Shortcut HTTP requests
+  unsigned long now = millis();
+  if (now - lastWifiCheckAt >= 10000UL) {
+    lastWifiCheckAt = now;
+    if (WiFi.status() != WL_CONNECTED) WiFi.reconnect();
+  }
+  MDNS.update();
   server.handleClient();
-}
-
-// Serve the main HTML control page
-void handleRoot() {
-  String html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>";
-  html += "<title>NodeMCU LED Control</title></head><body style='font-family:sans-serif;text-align:center;margin-top:40px;'>";
-  html += "<h1>NodeMCU LED Control</h1>";
-  html += "<p>Red LED: <a href='/red'><button style='background-color:red;color:white;padding:10px 20px;border:none;border-radius:6px;'>Toggle</button></a></p>";
-  html += "<p>Green LED: <a href='/green'><button style='background-color:green;color:white;padding:10px 20px;border:none;border-radius:6px;'>Toggle</button></a></p>";
-  html += "<p>Yellow LED: <a href='/yellow'><button style='background-color:gold;color:black;padding:10px 20px;border:none;border-radius:6px;'>Toggle</button></a></p>";
-  html += "</body></html>";
-  server.send(200, "text/html", html);
-}
-
-// Toggle the given LED pin (ON <-> OFF) and redirect back to "/"
-void handleLED(int ledPin) {
-  digitalWrite(ledPin, !digitalRead(ledPin));
-  server.sendHeader("Location", "/");
-  server.send(303); // HTTP 303 See Other redirects browser cleanly back home
 }

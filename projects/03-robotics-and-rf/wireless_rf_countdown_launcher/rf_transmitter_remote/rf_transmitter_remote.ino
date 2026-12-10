@@ -1,30 +1,28 @@
 /*
   ==============================================================================
-  PROJECT: Wireless 433MHz RF Countdown Launcher — Handheld Remote (Transmitter)
+  PROJECT: Wireless 433MHz RF Launcher — CRC-Protected Remote (Transmitter)
   BOARD:   Arduino Uno / Nano
-  LEVEL:   Intermediate
+  LEVEL:   Intermediate-Advanced Embedded RF Protocol
   ==============================================================================
 
-  HOW IT WORKS:
-  Pairs with `rf_receiver_launcher.ino`. When you press the remote trigger
-  button, this Arduino transmits the wireless 433 MHz ASK message `"START"`
-  using the RadioHead (`RH_ASK`) library and plays a short confirmation beep.
-  A 1-second cooldown prevents accidental double-triggers.
+  ENGINEERING HIGHLIGHTS:
+  - Framed Checksummed RF Packet (`[0xAA][SEQ][CMD][XOR_CRC]`):
+    433 MHz ASK bands pick up constant atmospheric/EMI noise. Instead of
+    sending plain text, every trigger sends a 4-byte framed packet with a
+    sync header (0xAA), rolling sequence ID, command code ('S'), and XOR CRC,
+    transmitted 3x in a burst for high link reliability while the receiver
+    deduplicates identical sequence IDs!
+  - Software Button Debounce (50 ms) + 1-Second Transmit Cooldown.
 
   WIRING GUIDE (WHERE TO JOIN EACH WIRE):
   ------------------------------------------------------------------------------
   Component Pin            -> Connect To Arduino Pin
   ------------------------------------------------------------------------------
-  433MHz RF TX VCC         -> 5V
-  433MHz RF TX GND         -> GND
-  433MHz RF TX DATA        -> Digital Pin 12 (Default RadioHead RH_ASK TX pin)
-  Trigger Pushbutton Pin 1 -> Digital Pin 4 (uses internal INPUT_PULLUP)
-  Trigger Pushbutton Pin 2 -> GND
-  Feedback Buzzer (+)      -> Digital Pin 9
-  Feedback Buzzer (-)      -> GND
+  433MHz RF TX VCC / GND   -> 5V / GND
+  433MHz RF TX DATA        -> Digital Pin 12 (Default RadioHead TX pin)
+  Trigger Pushbutton       -> Digital Pin 4 <-> GND (INPUT_PULLUP)
+  Feedback Buzzer (+)/(-)  -> Digital Pin 9 / GND
   ------------------------------------------------------------------------------
-  Tip: Solder a 17.3 cm straight wire antenna to the RF transmitter's ANT pad
-  for reliable long-range outdoor triggering!
 
   REQUIRED LIBRARIES:
   - SPI (built into Arduino IDE)
@@ -32,52 +30,74 @@
   ==============================================================================
 */
 
-#include <RH_ASK.h> // RadioHead Amplitude Shift Keying (433MHz RF) library
-#include <SPI.h>    // Required by RadioHead for compilation on AVR boards
+#include <RH_ASK.h>
+#include <SPI.h>
 
-// Create default RH_ASK object (2000 bps, TX = Pin 12, RX = Pin 11, PTT = Pin 10)
 RH_ASK rf;
 
-#define BUTTON_PIN 4 // Trigger pushbutton connected between Pin 4 and GND
-#define BUZZER_PIN 9 // Buzzer gives an audio beep whenever a packet is sent
+#define BUTTON_PIN 4
+#define BUZZER_PIN 9
 
-void setup() {
-  // Start Serial Monitor at 9600 baud for status logging
-  Serial.begin(9600);
+const uint8_t PKT_SYNC = 0xAA;
+const uint8_t CMD_START_TOGGLE = 'S';
 
-  // Initialize the 433MHz RF transmitter driver
-  if (!rf.init()) {
-    Serial.println(F("RF Transmitter init failed!"));
+uint8_t sequenceId = 1;
+bool lastRawReading = HIGH;
+bool stableButton = HIGH;
+unsigned long lastDebounceAt = 0;
+unsigned long lastSendAt = 0;
+
+void sendProtectedPacket(uint8_t cmd) {
+  uint8_t pkt[4];
+  pkt[0] = PKT_SYNC;
+  pkt[1] = sequenceId;
+  pkt[2] = cmd;
+  pkt[3] = pkt[0] ^ pkt[1] ^ pkt[2]; // XOR integrity checksum
+
+  // Transmit 3 redundant copies so RF interference doesn't drop the trigger;
+  // receiver deduplicates by sequenceId!
+  for (uint8_t retry = 0; retry < 3; retry++) {
+    rf.send(pkt, sizeof(pkt));
+    rf.waitPacketSent();
+    delay(20);
   }
 
-  // Enable internal pull-up resistor on Pin 4 (HIGH when unpressed, LOW when pressed)
+  Serial.print(F("[RF TX] Sent packet SEQ="));
+  Serial.print(sequenceId);
+  Serial.println(F(" CMD=START (3x burst, CRC OK)"));
+
+  sequenceId++;
+  if (sequenceId == 0) sequenceId = 1; // Keep sequence non-zero
+}
+
+void setup() {
+  Serial.begin(9600);
+  if (!rf.init()) {
+    Serial.println(F("[ERR] RF Transmitter init failed!"));
+  }
+
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   pinMode(BUZZER_PIN, OUTPUT);
-
-  Serial.println(F("RF Remote Transmitter Ready!"));
+  Serial.println(F("[INIT] CRC-Protected 433MHz Remote Ready."));
 }
 
 void loop() {
-  // static variables keep their values across loop() iterations
-  static unsigned long lastSendTime = 0; // Timestamp of the last RF transmission
-  static bool lastButtonState = HIGH;    // Previous button state for edge detection
+  unsigned long now = millis();
+  bool raw = digitalRead(BUTTON_PIN);
 
-  // Read current button state (LOW means pressed)
-  bool buttonState = digitalRead(BUTTON_PIN);
-
-  // Trigger only on a fresh press (HIGH -> LOW) AND at least 1000ms since last send
-  if (buttonState == LOW && lastButtonState == HIGH && millis() - lastSendTime > 1000) {
-    const char *msg = "START"; // Message payload expected by the receiver sketch
-
-    // Send the bytes over 433MHz RF and wait until transmission finishes
-    rf.send((uint8_t *)msg, strlen(msg));
-    rf.waitPacketSent();
-
-    Serial.println(F("RF Packet Sent: START"));
-    tone(BUZZER_PIN, 1000, 150); // Short 1000 Hz confirmation beep (150 ms)
-    lastSendTime = millis();     // Start 1-second cooldown
+  if (raw != lastRawReading) {
+    lastDebounceAt = now;
+    lastRawReading = raw;
   }
 
-  // Save current state for the next loop check
-  lastButtonState = buttonState;
+  if (now - lastDebounceAt >= 50UL) {
+    if (raw != stableButton) {
+      stableButton = raw;
+      if (stableButton == LOW && (now - lastSendAt >= 1000UL)) {
+        lastSendAt = now;
+        sendProtectedPacket(CMD_START_TOGGLE);
+        tone(BUZZER_PIN, 1200, 140);
+      }
+    }
+  }
 }

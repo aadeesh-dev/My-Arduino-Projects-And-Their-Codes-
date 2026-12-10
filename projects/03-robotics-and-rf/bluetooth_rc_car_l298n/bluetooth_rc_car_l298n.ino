@@ -1,267 +1,224 @@
 /*
   ==============================================================================
-  PROJECT: Bluetooth RC Car (L298N Driver + RGB Headlights + Horn + Failsafe)
+  PROJECT: Bluetooth RC Car (100Hz Slew-Rate Ramp + Deadband + Failsafe L298N)
   BOARD:   Arduino Uno / Nano
-  LEVEL:   Intermediate
+  LEVEL:   Advanced Robotics Motion Control (L298N Differential Drive)
   ==============================================================================
 
-  HOW IT WORKS:
-  An HC-05 Bluetooth module connects over UART Serial (9600 baud) to receive
-  commands from a smartphone controller app:
-  - Drives left & right motor pairs via an L298N H-bridge (PWM speed control).
-  - Controls an RGB status/headlight LED (Red = disconnected, Green = idle,
-    Yellow = reversing, White = headlight ON).
-  - Controls a horn buzzer and 10 speed levels ('0'-'9').
-  - Built-in failsafe: stops all motors automatically if no Bluetooth signal
-    arrives for more than 5 seconds.
+  ENGINEERING HIGHLIGHTS:
+  - 100 Hz Slew-Rate Limiter (Trapezoidal Acceleration/Deceleration Ramp):
+    Instead of snapping PWM from 0 -> 255 in 1 microsecond (which causes brownout
+    resets and wheel slip), `currentLeftPwm` and `currentRightPwm` ramp smoothly
+    every 10 ms toward their target velocities (faster deceleration for crisp stops).
+  - Motor Deadband Compensation: DC motors don't overcome static friction below
+    ~65 PWM. Non-zero target commands map smoothly into [65 .. 255].
+  - Watchdog Link-Loss Failsafe: If no Bluetooth command arrives within 2.0 s,
+    motors ramp down to a full stop and RGB pulses Red.
+  - Independent Headlights & Non-Blocking RGB Telemetry:
+      * Disconnected: Breathing Red pulse
+      * Connected Idle: Solid Green (or White if Headlights ON)
+      * Reversing: Flashing Amber/Yellow warning
 
   WIRING GUIDE (WHERE TO JOIN EACH WIRE):
   ------------------------------------------------------------------------------
   Component Pin            -> Connect To Arduino Pin
   ------------------------------------------------------------------------------
   L298N ENA (Remove jumper)-> Digital Pin 3 (PWM - Left motor speed)
-  L298N IN1                -> Digital Pin 4 (Left direction A)
-  L298N IN2                -> Digital Pin 5 (Left direction B)
-  L298N IN3                -> Digital Pin 6 (Right direction A)
-  L298N IN4                -> Digital Pin 7 (Right direction B)
+  L298N IN1 / IN2          -> Digital Pin 4 / Digital Pin 5
+  L298N IN3 / IN4          -> Digital Pin 6 / Digital Pin 7
   L298N ENB (Remove jumper)-> Digital Pin 9 (PWM - Right motor speed)
-  L298N 12V & GND          -> External Battery Pack (7.4V-12V) + Common GND to Arduino
-  L298N 5V                 -> Arduino VIN / 5V (only if battery <= 12V & jumper on)
-  RGB LED Red leg          -> Digital Pin 10 (PWM, via 220 Ohm resistor)
-  RGB LED Green leg        -> Digital Pin 11 (PWM, via 220 Ohm resistor)
-  RGB LED Blue leg         -> Digital Pin 12 (via 220 Ohm resistor)
-  RGB LED Common Cathode(-)-> GND
-  Horn Buzzer (+)          -> Digital Pin 13
-  Horn Buzzer (-)          -> GND
-  HC-05 VCC                -> 5V
-  HC-05 GND                -> GND
-  HC-05 TX                 -> Digital Pin 0 (RX) [Unplug during code upload!]
-  HC-05 RX                 -> Digital Pin 1 (TX) [Use 1k+2k voltage divider]
+  L298N 12V / GND          -> Battery Pack (7.4V-12V) + Common GND to Arduino
+  RGB LED R / G / B        -> D10 / D11 / D12 (each via 220 Ohm resistor) -> GND
+  Horn Buzzer (+) / (-)    -> Digital Pin 13 / GND
+  HC-05 VCC / GND          -> 5V / GND
+  HC-05 TX / RX            -> Digital Pin 0 (RX) / Digital Pin 1 (TX)
   ------------------------------------------------------------------------------
-  Note: See `assets/wiring_diagram.png` for the general L298N + HC-05 layout,
-  and follow the exact pin numbers above to match this code.
 
   REQUIRED LIBRARIES:
   None (uses built-in Arduino functions only).
   ==============================================================================
 */
 
-// ---------------- MOTOR PINS (L298N) ----------------
-#define ENA 3 // PWM pin controlling Left motors speed (0-255)
-#define IN1 4 // Left motors direction control 1
-#define IN2 5 // Left motors direction control 2
+#define ENA 3
+#define IN1 4
+#define IN2 5
+#define ENB 9
+#define IN3 6
+#define IN4 7
 
-#define ENB 9 // PWM pin controlling Right motors speed (0-255)
-#define IN3 6 // Right motors direction control 1
-#define IN4 7 // Right motors direction control 2
+#define BUZ_PIN 13
+#define R_PIN 10
+#define G_PIN 11
+#define B_PIN 12
 
-// ---------------- OTHER PINS ----------------
-#define buzPin 13 // Horn buzzer pin
-#define rPin 10   // RGB LED Red channel
-#define gPin 11   // RGB LED Green channel
-#define bPin 12   // RGB LED Blue channel
+// Kinematics & control loop parameters
+const unsigned long CONTROL_PERIOD_MS = 10UL;   // 100 Hz motion update rate
+const unsigned long FAILSAFE_TIMEOUT_MS = 2000UL; // Auto-stop if BT silent > 2s
+const int ACCEL_STEP = 14;                        // Max PWM increase per 10ms tick
+const int DECEL_STEP = 26;                        // Faster braking ramp per 10ms tick
+const int MIN_EFFECTIVE_PWM = 65;                 // Static friction deadband compensation
 
-// State variables
-int valSpeed = 255;              // Default speed (maximum = 255)
-bool btConnected = false;        // Tracks whether commands are actively arriving
-unsigned long lastCmdTime = 0;   // Timestamp (ms) of the last received Bluetooth byte
+// Motion state (signed -255..+255 where negative = reverse)
+int maxSpeed = 255;
+int targetLeftPwm = 0;
+int targetRightPwm = 0;
+int currentLeftPwm = 0;
+int currentRightPwm = 0;
 
-// ---------------- SETUP ----------------
+bool btConnected = false;
+bool headlightsOn = false;
+bool hornOn = false;
+unsigned long lastCmdTime = 0;
+unsigned long lastControlTick = 0;
+
+void setRGB(uint8_t r, uint8_t g, uint8_t b) {
+  analogWrite(R_PIN, r);
+  analogWrite(G_PIN, g);
+  digitalWrite(B_PIN, (b > 127) ? HIGH : LOW); // Pin 12 is non-PWM on Uno
+}
+
+// Compensate motor deadband so low speeds still turn the wheels smoothly
+int mapDeadband(int signedSpeed) {
+  if (signedSpeed == 0) return 0;
+  int mag = abs(signedSpeed);
+  int scaled = map(constrain(mag, 1, 255), 1, 255, MIN_EFFECTIVE_PWM, 255);
+  return (signedSpeed > 0) ? scaled : -scaled;
+}
+
+void setDifferentialTarget(int leftCmd, int rightCmd) {
+  targetLeftPwm = mapDeadband(leftCmd);
+  targetRightPwm = mapDeadband(rightCmd);
+}
+
+// Move `current` toward `target` bounded by asymmetric accel/decel slew rates
+int slewStep(int current, int target) {
+  if (current == target) return current;
+  // Determine whether magnitude is decreasing / reversing (use brisker decel step)
+  bool braking = (abs(target) < abs(current)) || ((current > 0 && target < 0) || (current < 0 && target > 0));
+  int step = braking ? DECEL_STEP : ACCEL_STEP;
+
+  if (current < target) return min(target, current + step);
+  return max(target, current - step);
+}
+
+// Push signed (-255..255) PWM commands to the L298N H-bridge pins
+void applyMotors(int leftPwm, int rightPwm) {
+  if (leftPwm > 0) {
+    analogWrite(ENA, leftPwm);
+    digitalWrite(IN1, HIGH);
+    digitalWrite(IN2, LOW);
+  } else if (leftPwm < 0) {
+    analogWrite(ENA, -leftPwm);
+    digitalWrite(IN1, LOW);
+    digitalWrite(IN2, HIGH);
+  } else {
+    analogWrite(ENA, 0);
+    digitalWrite(IN1, LOW);
+    digitalWrite(IN2, LOW);
+  }
+
+  if (rightPwm > 0) {
+    analogWrite(ENB, rightPwm);
+    digitalWrite(IN3, HIGH);
+    digitalWrite(IN4, LOW);
+  } else if (rightPwm < 0) {
+    analogWrite(ENB, -rightPwm);
+    digitalWrite(IN3, LOW);
+    digitalWrite(IN4, HIGH);
+  } else {
+    analogWrite(ENB, 0);
+    digitalWrite(IN3, LOW);
+    digitalWrite(IN4, LOW);
+  }
+}
+
+void handleCommand(char cmd) {
+  switch (cmd) {
+    case 'F': setDifferentialTarget(maxSpeed, maxSpeed); break;
+    case 'B': setDifferentialTarget(-maxSpeed, -maxSpeed); break;
+    case 'L': setDifferentialTarget(-maxSpeed, maxSpeed); break;
+    case 'R': setDifferentialTarget(maxSpeed, -maxSpeed); break;
+    case 'G': setDifferentialTarget(maxSpeed / 4, maxSpeed); break;
+    case 'H': setDifferentialTarget(maxSpeed, maxSpeed / 4); break;
+    case 'I': setDifferentialTarget(-maxSpeed / 4, -maxSpeed); break;
+    case 'J': setDifferentialTarget(-maxSpeed, -maxSpeed / 4); break;
+    case 'S':
+    case 'T': setDifferentialTarget(0, 0); break;
+
+    case 'Y': hornOn = true; digitalWrite(BUZ_PIN, HIGH); break;
+    case 'y': hornOn = false; digitalWrite(BUZ_PIN, LOW); break;
+
+    case 'X': headlightsOn = true; break;
+    case 'x': headlightsOn = false; break;
+
+    case '0': maxSpeed = 0;   break;
+    case '1': maxSpeed = 28;  break;
+    case '2': maxSpeed = 56;  break;
+    case '3': maxSpeed = 85;  break;
+    case '4': maxSpeed = 113; break;
+    case '5': maxSpeed = 141; break;
+    case '6': maxSpeed = 170; break;
+    case '7': maxSpeed = 198; break;
+    case '8': maxSpeed = 226; break;
+    case '9': maxSpeed = 255; break;
+  }
+}
+
+void updateStatusLED(unsigned long now) {
+  if (!btConnected) {
+    // Disconnected: smooth 1 Hz breathing Red pulse
+    int phase = (int)((now % 1000UL) * 255UL / 500UL);
+    uint8_t level = (phase <= 255) ? phase : (510 - phase);
+    setRGB(level, 0, 0);
+  } else if (targetLeftPwm < 0 || targetRightPwm < 0) {
+    // Reversing hazard strobe (Amber/Yellow)
+    bool flash = ((now / 200UL) % 2) == 0;
+    setRGB(flash ? 255 : 0, flash ? 180 : 0, 0);
+  } else if (headlightsOn) {
+    setRGB(255, 255, 255); // White Headlights ON
+  } else if (targetLeftPwm == 0 && targetRightPwm == 0) {
+    setRGB(0, 200, 0); // Connected & Idle -> Green
+  } else {
+    setRGB(0, 80, 0);  // Driving forward -> Dim Green telemetry
+  }
+}
+
 void setup() {
-  // Start Serial at 9600 baud (standard HC-05 Bluetooth data rate)
   Serial.begin(9600);
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+  pinMode(ENA, OUTPUT); pinMode(ENB, OUTPUT);
+  pinMode(BUZ_PIN, OUTPUT);
+  pinMode(R_PIN, OUTPUT); pinMode(G_PIN, OUTPUT); pinMode(B_PIN, OUTPUT);
 
-  // Configure all L298N motor pins as outputs
-  pinMode(IN1, OUTPUT);
-  pinMode(IN2, OUTPUT);
-  pinMode(IN3, OUTPUT);
-  pinMode(IN4, OUTPUT);
-  pinMode(ENA, OUTPUT);
-  pinMode(ENB, OUTPUT);
-
-  // Configure horn and RGB LED pins as outputs
-  pinMode(buzPin, OUTPUT);
-  pinMode(rPin, OUTPUT);
-  pinMode(gPin, OUTPUT);
-  pinMode(bPin, OUTPUT);
-
-  // Start safely stopped
-  StopMotors();
-
-  // Bluetooth NOT connected yet -> Glow RED
+  applyMotors(0, 0);
   setRGB(255, 0, 0);
 }
 
-// ---------------- MAIN LOOP ----------------
 void loop() {
-  // If any Bluetooth command byte is waiting in the Serial buffer:
-  if (Serial.available() > 0) {
+  unsigned long now = millis();
+
+  // 1. Drain any pending Bluetooth command bytes
+  while (Serial.available() > 0) {
     btConnected = true;
-    lastCmdTime = millis(); // Reset failsafe timer
-    setRGB(0, 255, 0);      // Green = Connected / Ready
-
-    char cmd = Serial.read(); // Read the 1-character command
-    handleCommand(cmd);       // Execute movement, speed, horn, or light action
+    lastCmdTime = now;
+    char cmd = Serial.read();
+    handleCommand(cmd);
   }
 
-  // Failsafe: if no command arrives for > 5 seconds, stop motors & show Red
-  if (btConnected && (millis() - lastCmdTime > 5000)) {
+  // 2. Link-loss failsafe watchdog
+  if (btConnected && (now - lastCmdTime > FAILSAFE_TIMEOUT_MS)) {
     btConnected = false;
-    StopMotors();
-    setRGB(255, 0, 0); // Red = Disconnected / Failsafe triggered
-  }
-}
-
-// ---------------- COMMAND HANDLER ----------------
-void handleCommand(char cmd) {
-  // Turn OFF status RGB while actively driving (reverse/headlights override below)
-  if (cmd == 'F' || cmd == 'B' || cmd == 'L' || cmd == 'R' ||
-      cmd == 'G' || cmd == 'H' || cmd == 'I' || cmd == 'J') {
-    setRGB(0, 0, 0);
+    setDifferentialTarget(0, 0);
+    digitalWrite(BUZ_PIN, LOW);
   }
 
-  switch (cmd) {
-    case 'F': // Forward
-      moveForward(valSpeed);
-      break;
-
-    case 'B': // Backward (show Yellow reverse warning light)
-      setRGB(255, 255, 0);
-      moveBackward(valSpeed);
-      break;
-
-    case 'L': // Spin Left
-      turnLeft(valSpeed);
-      break;
-
-    case 'R': // Spin Right
-      turnRight(valSpeed);
-      break;
-
-    case 'G': // Forward-Left arc (left wheels at 25% speed)
-      moveCustom(valSpeed / 4, valSpeed);
-      break;
-
-    case 'H': // Forward-Right arc (right wheels at 25% speed)
-      moveCustom(valSpeed, valSpeed / 4);
-      break;
-
-    case 'I': // Backward-Left arc (Yellow light + slow left reverse)
-      setRGB(255, 255, 0);
-      moveCustom(-valSpeed / 4, -valSpeed);
-      break;
-
-    case 'J': // Backward-Right arc (Yellow light + slow right reverse)
-      setRGB(255, 255, 0);
-      moveCustom(-valSpeed, -valSpeed / 4);
-      break;
-
-    case 'S': // Stop
-      StopMotors();
-      break;
-
-    // HORN CONTROL
-    case 'Y': digitalWrite(buzPin, HIGH); break; // Horn ON
-    case 'y': digitalWrite(buzPin, LOW);  break; // Horn OFF
-
-    // HEADLIGHT CONTROL
-    case 'X': setRGB(255, 255, 255); break; // Headlight ON (White)
-    case 'x': setRGB(0, 0, 0);       break; // Headlight OFF
-
-    // SPEED PRESETS (0 = stopped, 9 = max speed 255)
-    case '0': SetSpeed(0);   break;
-    case '1': SetSpeed(25);  break;
-    case '2': SetSpeed(50);  break;
-    case '3': SetSpeed(75);  break;
-    case '4': SetSpeed(100); break;
-    case '5': SetSpeed(125); break;
-    case '6': SetSpeed(150); break;
-    case '7': SetSpeed(175); break;
-    case '8': SetSpeed(200); break;
-    case '9': SetSpeed(255); break;
+  // 3. Deterministic 100 Hz Slew-Rate Motion Control Loop
+  if (now - lastControlTick >= CONTROL_PERIOD_MS) {
+    lastControlTick = now;
+    currentLeftPwm = slewStep(currentLeftPwm, targetLeftPwm);
+    currentRightPwm = slewStep(currentRightPwm, targetRightPwm);
+    applyMotors(currentLeftPwm, currentRightPwm);
+    updateStatusLED(now);
   }
-}
-
-// ---------------- MOTOR FUNCTIONS ----------------
-void SetSpeed(int s) {
-  valSpeed = s;
-}
-
-// Spin both left and right motors forward
-void moveForward(int s) {
-  analogWrite(ENA, s);
-  analogWrite(ENB, s);
-  digitalWrite(IN1, HIGH);
-  digitalWrite(IN2, LOW);
-  digitalWrite(IN3, HIGH);
-  digitalWrite(IN4, LOW);
-}
-
-// Spin both left and right motors backward
-void moveBackward(int s) {
-  analogWrite(ENA, s);
-  analogWrite(ENB, s);
-  digitalWrite(IN1, LOW);
-  digitalWrite(IN2, HIGH);
-  digitalWrite(IN3, LOW);
-  digitalWrite(IN4, HIGH);
-}
-
-// Pivot left: left motors backward, right motors forward
-void turnLeft(int s) {
-  analogWrite(ENA, s);
-  analogWrite(ENB, s);
-  digitalWrite(IN1, LOW);
-  digitalWrite(IN2, HIGH);
-  digitalWrite(IN3, HIGH);
-  digitalWrite(IN4, LOW);
-}
-
-// Pivot right: left motors forward, right motors backward
-void turnRight(int s) {
-  analogWrite(ENA, s);
-  analogWrite(ENB, s);
-  digitalWrite(IN1, HIGH);
-  digitalWrite(IN2, LOW);
-  digitalWrite(IN3, LOW);
-  digitalWrite(IN4, HIGH);
-}
-
-// Independent speed/direction control for curved steering (-255 to +255)
-void moveCustom(int leftSpeed, int rightSpeed) {
-  // LEFT MOTOR PAIR
-  if (leftSpeed >= 0) {
-    analogWrite(ENA, leftSpeed);
-    digitalWrite(IN1, HIGH);
-    digitalWrite(IN2, LOW);
-  } else {
-    analogWrite(ENA, -leftSpeed); // Convert negative speed to positive PWM magnitude
-    digitalWrite(IN1, LOW);
-    digitalWrite(IN2, HIGH);
-  }
-
-  // RIGHT MOTOR PAIR
-  if (rightSpeed >= 0) {
-    analogWrite(ENB, rightSpeed);
-    digitalWrite(IN3, HIGH);
-    digitalWrite(IN4, LOW);
-  } else {
-    analogWrite(ENB, -rightSpeed);
-    digitalWrite(IN3, LOW);
-    digitalWrite(IN4, HIGH);
-  }
-}
-
-// Disable PWM enable pins to cut power to all motors
-void StopMotors() {
-  analogWrite(ENA, 0);
-  analogWrite(ENB, 0);
-}
-
-// ---------------- RGB FUNCTION ----------------
-// Set Red, Green, and Blue brightness (0-255 each)
-void setRGB(int r, int g, int b) {
-  analogWrite(rPin, r);
-  analogWrite(gPin, g);
-  analogWrite(bPin, b);
 }

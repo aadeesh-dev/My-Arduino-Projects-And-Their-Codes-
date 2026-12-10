@@ -1,33 +1,29 @@
 /*
   ==============================================================================
-  PROJECT: Smart Blind Stick v2 (Ultrasonic + Buzzer + Vibration + LEDs)
+  PROJECT: Smart Blind Stick v2 (Median DSP + Proportional Proximity Cadence)
   BOARD:   Arduino Uno / Nano
-  LEVEL:   Beginner
+  LEVEL:   Beginner -> Advanced Multi-Modal Assistive Feedback
   ==============================================================================
 
-  HOW IT WORKS:
-  Designed as an assistive walking stick for visually impaired users.
-  An HC-SR04 ultrasonic sensor scans ahead for obstacles:
-  - Safe path (> 50 cm): Green LED turns ON; buzzer and vibration motor stay OFF.
-  - Obstacle detected (1 to 50 cm): Red LED turns ON, buzzer sounds an audio
-    alert, and the coin vibration motor provides silent haptic feedback.
+  ENGINEERING HIGHLIGHTS:
+  - 3-Zone Proportional Haptic & Audio Cadence:
+      * Zone SAFE (> 80 cm): Green LED ON, buzzer & vibration OFF.
+      * Zone CAUTION (35 - 80 cm): Pulse interval scales dynamically with
+        distance (closer = faster pulses!), Red + Green LEDs.
+      * Zone CRITICAL (<= 35 cm): Continuous urgent alert + Red LED!
+  - 3-Sample Median Filter: Eliminates noisy echoes from uneven pavement/grass.
+  - Non-blocking `millis()` timing keeps scan rate responsive at all times.
 
   WIRING GUIDE (WHERE TO JOIN EACH WIRE):
   ------------------------------------------------------------------------------
   Component Pin            -> Connect To Arduino Pin
   ------------------------------------------------------------------------------
-  HC-SR04 VCC              -> 5V
-  HC-SR04 GND              -> GND
-  HC-SR04 TRIG             -> Digital Pin 9
-  HC-SR04 ECHO             -> Digital Pin 10
-  Active Buzzer (+)        -> Digital Pin 11
-  Active Buzzer (-)        -> GND
-  Green LED (+)            -> Digital Pin 12 (via a 220 Ohm resistor)
-  Green LED (-)            -> GND
-  Red LED (+)              -> Digital Pin 13 (via a 220 Ohm resistor)
-  Red LED (-)              -> GND
-  Vibration Motor (+)      -> Digital Pin 7 (or via NPN transistor + diode for larger motors)
-  Vibration Motor (-)      -> GND
+  HC-SR04 VCC / GND        -> 5V / GND
+  HC-SR04 TRIG / ECHO      -> Digital Pin 9 / Digital Pin 10
+  Active Buzzer (+) / (-)  -> Digital Pin 11 / GND
+  Green LED (+) / (-)      -> Digital Pin 12 (via 220 Ohm) / GND
+  Red LED (+) / (-)        -> Digital Pin 13 (via 220 Ohm) / GND
+  Vibration Motor (+)/(-)  -> Digital Pin 7 / GND
   ------------------------------------------------------------------------------
 
   REQUIRED LIBRARIES:
@@ -35,72 +31,97 @@
   ==============================================================================
 */
 
-// Pin definitions
-const int trigPin = 9;    // Ultrasonic Sensor Trigger pin
-const int echoPin = 10;   // Ultrasonic Sensor Echo pin
-const int buzzerPin = 11; // Active Buzzer (+) pin
-const int greenLed = 12;  // Green LED (Safe path indicator)
-const int redLed = 13;    // Red LED (Obstacle alert indicator)
-const int motorPin = 7;   // Vibration Motor (+) pin
+const uint8_t TRIG_PIN = 9;
+const uint8_t ECHO_PIN = 10;
+const uint8_t BUZZER_PIN = 11;
+const uint8_t GREEN_LED = 12;
+const uint8_t RED_LED = 13;
+const uint8_t MOTOR_PIN = 7;
 
-// Measurement variables
-long duration;                  // Sound wave round-trip travel time (microseconds)
-int distance;                   // Calculated obstacle distance (centimeters)
-const int safetyDistance = 50;  // Alert threshold in cm (triggers at <= 50 cm)
+const int CAUTION_CM = 80;
+const int CRITICAL_CM = 35;
+
+unsigned long lastScanAt = 0;
+unsigned long lastPulseToggleAt = 0;
+bool pulseActive = false;
+int smoothedDistanceCm = 200;
+
+int pingSingleCm() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  unsigned long duration = pulseIn(ECHO_PIN, HIGH, 20000UL);
+  if (duration == 0) return -1;
+  int cm = (int)((duration * 0.0343f) / 2.0f);
+  return (cm >= 2 && cm <= 300) ? cm : -1;
+}
+
+int pingMedian3Cm() {
+  int a = pingSingleCm(); delay(6);
+  int b = pingSingleCm(); delay(6);
+  int c = pingSingleCm();
+  if (a < 0) a = 999;
+  if (b < 0) b = 999;
+  if (c < 0) c = 999;
+  int med = max(min(a, b), min(max(a, b), c));
+  return (med >= 998) ? -1 : med;
+}
 
 void setup() {
-  // Initialize Serial Monitor at 9600 baud for testing and calibration
   Serial.begin(9600);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(GREEN_LED, OUTPUT);
+  pinMode(RED_LED, OUTPUT);
+  pinMode(MOTOR_PIN, OUTPUT);
 
-  // Configure sensor and output pin modes
-  pinMode(trigPin, OUTPUT);
-  pinMode(echoPin, INPUT);
-  pinMode(buzzerPin, OUTPUT);
-  pinMode(greenLed, OUTPUT);
-  pinMode(redLed, OUTPUT);
-  pinMode(motorPin, OUTPUT);
-
-  // Start with the Green "Safe" LED ON
-  digitalWrite(greenLed, HIGH);
-  Serial.println(F("Smart Blind Stick v2 Initialized!"));
+  digitalWrite(GREEN_LED, HIGH);
+  Serial.println(F("[INIT] Smart Blind Stick v2 (Proportional Alert) Ready."));
 }
 
 void loop() {
-  // 1. Clear TRIG pin before starting a new ultrasonic pulse
-  digitalWrite(trigPin, LOW);
-  delayMicroseconds(2);
+  unsigned long now = millis();
 
-  // 2. Send a 10-microsecond HIGH pulse to emit ultrasonic sound waves
-  digitalWrite(trigPin, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(trigPin, LOW);
+  // 1. Scan ahead every 60 ms
+  if (now - lastScanAt >= 60UL) {
+    lastScanAt = now;
+    int med = pingMedian3Cm();
+    smoothedDistanceCm = (med > 0) ? med : 200;
 
-  // 3. Measure how long the ECHO pin stays HIGH (sound round-trip time in us)
-  duration = pulseIn(echoPin, HIGH);
-
-  // 4. Convert travel time to distance in cm (speed of sound = 0.034 cm/us; divide by 2)
-  distance = duration * 0.034 / 2;
-
-  // 5. Print distance to Serial Monitor (Tools -> Serial Monitor)
-  Serial.print(F("Distance: "));
-  Serial.print(distance);
-  Serial.println(F(" cm"));
-
-  // 6. Check if an obstacle is within the safety threshold (ignore 0/timeout errors)
-  if (distance <= safetyDistance && distance > 0) {
-    // --- OBSTACLE DETECTED ---
-    digitalWrite(greenLed, LOW);   // Turn OFF safe LED
-    digitalWrite(redLed, HIGH);    // Turn ON danger LED
-    digitalWrite(buzzerPin, HIGH); // Sound audio buzzer
-    digitalWrite(motorPin, HIGH);  // Trigger tactile vibration motor
-  } else {
-    // --- PATH IS CLEAR ---
-    digitalWrite(greenLed, HIGH);  // Turn ON safe LED
-    digitalWrite(redLed, LOW);     // Turn OFF danger LED
-    digitalWrite(buzzerPin, LOW);  // Silence buzzer
-    digitalWrite(motorPin, LOW);   // Stop vibration motor
+    Serial.print(F("Distance: "));
+    Serial.print(smoothedDistanceCm);
+    Serial.println(F(" cm"));
   }
 
-  // Wait 100ms before the next scan for stable readings
-  delay(100);
+  // 2. Multi-zone proportional haptic & audio feedback
+  if (smoothedDistanceCm <= CRITICAL_CM) {
+    // CRITICAL: Immediate continuous vibration + buzzer + Red LED
+    digitalWrite(GREEN_LED, LOW);
+    digitalWrite(RED_LED, HIGH);
+    digitalWrite(BUZZER_PIN, HIGH);
+    digitalWrite(MOTOR_PIN, HIGH);
+  } else if (smoothedDistanceCm <= CAUTION_CM) {
+    // CAUTION: Pulse cadence accelerates smoothly from 450ms down to 100ms
+    digitalWrite(GREEN_LED, LOW);
+    digitalWrite(RED_LED, HIGH);
+    unsigned long cadenceMs = (unsigned long)map(smoothedDistanceCm, CRITICAL_CM, CAUTION_CM, 100, 450);
+
+    if (now - lastPulseToggleAt >= cadenceMs) {
+      lastPulseToggleAt = now;
+      pulseActive = !pulseActive;
+      digitalWrite(BUZZER_PIN, pulseActive ? HIGH : LOW);
+      digitalWrite(MOTOR_PIN, pulseActive ? HIGH : LOW);
+    }
+  } else {
+    // SAFE PATH
+    pulseActive = false;
+    digitalWrite(GREEN_LED, HIGH);
+    digitalWrite(RED_LED, LOW);
+    digitalWrite(BUZZER_PIN, LOW);
+    digitalWrite(MOTOR_PIN, LOW);
+  }
 }

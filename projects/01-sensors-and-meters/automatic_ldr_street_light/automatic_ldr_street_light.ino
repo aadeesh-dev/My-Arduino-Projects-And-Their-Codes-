@@ -1,15 +1,18 @@
 /*
   ==============================================================================
-  PROJECT: Automatic LDR Street Light (Dusk-to-Dawn Light Controller)
+  PROJECT: Automatic LDR Street Light (Persistence Filter + Failsafe Telemetry)
   BOARD:   Arduino Uno / Nano
-  LEVEL:   Beginner
+  LEVEL:   Beginner -> Advanced Embedded Pattern (Time-Qualified Debouncing)
   ==============================================================================
 
-  HOW IT WORKS:
-  An LDR (Light Dependent Resistor) sensor module detects ambient brightness.
-  When it gets dark, the module outputs a HIGH signal on its digital pin (DO).
-  The Arduino reads that signal and automatically turns ON a street-light LED
-  (and turns it OFF again when daylight returns).
+  ENGINEERING HIGHLIGHTS:
+  - Time-Qualified Persistence Filter: Real street lights must NOT flicker ON/OFF
+    when car headlights sweep past or a cloud briefly passes! We require the
+    ambient light state to stay continuously dark/bright for 1.5 seconds
+    (PERSISTENCE_MS) before switching the output.
+  - Edge-Triggered Event Logging: Prints clean state transitions + uptime
+    timestamps instead of flooding the Serial Monitor every loop.
+  - Zero-delay() Non-Blocking Architecture using millis().
 
   WIRING GUIDE (WHERE TO JOIN EACH WIRE):
   ------------------------------------------------------------------------------
@@ -21,50 +24,70 @@
   Street Light LED (+)     -> Digital Pin 13 (via a 220 Ohm resistor)
   Street Light LED (-)     -> GND
   ------------------------------------------------------------------------------
-  Note: Digital Pin 13 also controls the Arduino's built-in "L" LED, so you can
-  test this code even before wiring an external LED!
+  Note: Digital Pin 13 also drives the Uno's built-in "L" LED for instant testing.
 
   REQUIRED LIBRARIES:
   None (uses built-in Arduino functions only).
   ==============================================================================
 */
 
-// Store the pin numbers in constant integer variables so they never change accidentally.
-const int ldrPin = 2;   // Digital Pin 2 receives HIGH (dark) or LOW (bright) from the LDR module
-const int ledPin = 13;  // Digital Pin 13 powers the street-light LED (and built-in onboard LED)
+const uint8_t LDR_PIN = 2;   // Digital Pin 2 reads comparator output from LDR module
+const uint8_t LED_PIN = 13;  // Digital Pin 13 controls the street-light LED
+
+// Time-qualification window: sensor must agree for 1500 ms before switching state
+const unsigned long PERSISTENCE_MS = 1500UL;
+const unsigned long SAMPLE_INTERVAL_MS = 50UL;   // Poll sensor at 20 Hz
+const unsigned long TELEMETRY_INTERVAL_MS = 2000UL;
+
+bool lightIsOn = false;            // Confirmed output state (false = OFF, true = ON)
+bool pendingDarkState = false;     // Candidate state waiting to pass persistence check
+unsigned long stateCandidateAt = 0;
+unsigned long lastSampleAt = 0;
+unsigned long lastTelemetryAt = 0;
 
 void setup() {
-  // Start Serial communication at 9600 bits/sec so we can view live messages in Serial Monitor
   Serial.begin(9600);
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(LDR_PIN, INPUT);
+  digitalWrite(LED_PIN, LOW); // Safe startup state: light OFF
 
-  // Configure the LED pin as an OUTPUT so the Arduino can send voltage (5V/0V) to it
-  pinMode(ledPin, OUTPUT);
-
-  // Configure the LDR pin as an INPUT so the Arduino can read signals from the sensor
-  pinMode(ldrPin, INPUT);
-
-  Serial.println("Automatic Street Light Initialized!");
+  Serial.println(F("[INIT] Automatic LDR Street Light (Persistence-Filtered) Ready"));
 }
 
 void loop() {
-  // Read the digital signal from the LDR sensor module (returns HIGH = 1 or LOW = 0)
-  int ldrValue = digitalRead(ldrPin);
+  unsigned long now = millis();
 
-  // Print the current sensor reading to the Serial Monitor for easy debugging
-  Serial.print("LDR Digital Reading: ");
-  Serial.println(ldrValue);
+  // 1. Sample the LDR sensor at a deterministic 20 Hz rate (every 50 ms)
+  if (now - lastSampleAt >= SAMPLE_INTERVAL_MS) {
+    lastSampleAt = now;
 
-  // Most 4-pin LDR modules output HIGH when it is dark (adjust the blue potentiometer if reversed)
-  if (ldrValue == HIGH) {
-    // Send 5V to the LED pin to turn the street light ON
-    digitalWrite(ledPin, HIGH);
-    Serial.println("Status: Dark detected -> Street light ON");
-  } else {
-    // Send 0V to the LED pin to turn the street light OFF
-    digitalWrite(ledPin, LOW);
-    Serial.println("Status: Daylight detected -> Street light OFF");
+    // Most 4-pin LDR modules output HIGH when dark (turn onboard trimpot to calibrate)
+    bool readingIsDark = (digitalRead(LDR_PIN) == HIGH);
+
+    // If raw reading flips compared to our pending candidate, restart the persistence timer
+    if (readingIsDark != pendingDarkState) {
+      pendingDarkState = readingIsDark;
+      stateCandidateAt = now;
+    }
+
+    // Only commit the new state once it has held steady for >= PERSISTENCE_MS (1.5s)
+    if (pendingDarkState != lightIsOn && (now - stateCandidateAt >= PERSISTENCE_MS)) {
+      lightIsOn = pendingDarkState;
+      digitalWrite(LED_PIN, lightIsOn ? HIGH : LOW);
+
+      Serial.print(F("[EVENT t="));
+      Serial.print(now / 1000.0, 1);
+      Serial.println(lightIsOn ? F("s] Confirmed DARK -> Street Light ON")
+                               : F("s] Confirmed BRIGHT -> Street Light OFF"));
+    }
   }
 
-  // Wait 200 milliseconds (0.2 seconds) so the Serial Monitor stays easy to read
-  delay(200);
+  // 2. Periodic low-noise heartbeat telemetry every 2 seconds
+  if (now - lastTelemetryAt >= TELEMETRY_INTERVAL_MS) {
+    lastTelemetryAt = now;
+    Serial.print(F("[TELEMETRY] RawLDR="));
+    Serial.print(digitalRead(LDR_PIN));
+    Serial.print(F(" | StreetLight="));
+    Serial.println(lightIsOn ? F("ON") : F("OFF"));
+  }
 }

@@ -1,13 +1,18 @@
 /*
   ==============================================================================
-  PROJECT: DHT11 Temperature & Humidity Monitor on 16x2 I2C LCD
+  PROJECT: DHT11 Climate Station (Heat Index, Dew Point & Min/Max LCD Monitor)
   BOARD:   Arduino Uno / Nano
-  LEVEL:   Beginner
+  LEVEL:   Beginner -> Intermediate (Psychrometric Math + Non-Blocking Polling)
   ==============================================================================
 
-  HOW IT WORKS:
-  A DHT11 sensor measures room temperature (in Celsius) and relative humidity
-  (in %), and displays both values live on a 16x2 I2C LCD screen.
+  ENGINEERING HIGHLIGHTS:
+  - Magnus-Tetens Dew Point Calculation: Computes exact dew point temperature
+    from relative humidity and temperature without heavy external libraries.
+  - Heat Index ("Feels Like") via DHT library psychrometric polynomial.
+  - Fault-Tolerant Sensor Cache: Retains last valid reading across transient
+    checksum/timing glitches and tracks consecutive fault counts.
+  - Alternating 2-Page Non-Blocking LCD View: Cycles between Live Temp/Humidity
+    and Dew Point / Min-Max Summary every 4 seconds without blocking `loop()`.
 
   WIRING GUIDE (WHERE TO JOIN EACH WIRE):
   ------------------------------------------------------------------------------
@@ -18,12 +23,9 @@
   DHT11 DATA (OUT)         -> Digital Pin 2
   16x2 I2C LCD VCC         -> 5V
   16x2 I2C LCD GND         -> GND
-  16x2 I2C LCD SDA         -> Analog Pin A4 (I2C Data line on Uno/Nano)
-  16x2 I2C LCD SCL         -> Analog Pin A5 (I2C Clock line on Uno/Nano)
+  16x2 I2C LCD SDA         -> Analog Pin A4 (I2C Data)
+  16x2 I2C LCD SCL         -> Analog Pin A5 (I2C Clock)
   ------------------------------------------------------------------------------
-  Tip: If you use a bare 4-pin DHT11 (not on a PCB module), add a 10 kOhm
-  pull-up resistor between VCC and DATA. Also verify your LCD's I2C address
-  (usually 0x27 or 0x3F) using the i2c_bus_scanner project.
 
   REQUIRED LIBRARIES (Install from Arduino Library Manager):
   - LCD_I2C (by Blackhack)
@@ -31,79 +33,154 @@
   ==============================================================================
 */
 
-#include <LCD_I2C.h> // Library to control the 16x2 LCD over the 2-wire I2C bus
-#include <DHT.h>     // Library to read temperature and humidity from DHT sensors
+#include <LCD_I2C.h> // PCF8574 16x2 I2C LCD driver
+#include <DHT.h>     // DHT11/DHT22 sensor driver
+#include <math.h>    // log() for Magnus-Tetens dew point formula
 
-#define DHTPIN 2      // Digital Pin 2 is connected to the DHT11 data pin
-#define DHTTYPE DHT11 // Tell the library we are using a DHT11 (instead of DHT22)
+#define DHTPIN 2
+#define DHTTYPE DHT11
 
-// Create an LCD object at I2C address 0x27 with 16 columns and 2 rows
 LCD_I2C lcd(0x27, 16, 2);
-
-// Create a DHT sensor object using the pin and sensor type defined above
 DHT dht(DHTPIN, DHTTYPE);
 
-void setup() {
-  // Start Serial Monitor at 9600 baud so we can also log readings to a PC
-  Serial.begin(9600);
+// Custom 5x8 LCD icons (thermometer and water droplet)
+uint8_t iconTemp[8] = {0b00100, 0b01010, 0b01010, 0b01110, 0b01110, 0b11111, 0b11111, 0b01110};
+uint8_t iconDrop[8] = {0b00100, 0b00100, 0b01010, 0b01010, 0b10001, 0b10001, 0b10001, 0b01110};
 
-  // Initialize the LCD screen and turn on its backlight
+// Timing constants (non-blocking)
+const unsigned long SAMPLE_PERIOD_MS = 2000UL; // DHT11 hardware minimum sampling period
+const unsigned long PAGE_PERIOD_MS = 4000UL;   // Switch LCD summary page every 4 seconds
+
+// Sensor state & statistics
+float lastTempC = 0.0f;
+float lastHumidity = 0.0f;
+float lastHeatIndexC = 0.0f;
+float lastDewPointC = 0.0f;
+float minTempC = 999.0f;
+float maxTempC = -999.0f;
+bool hasValidReading = false;
+uint8_t consecutiveErrors = 0;
+
+unsigned long lastSampleAt = 0;
+unsigned long lastPageSwitchAt = 0;
+uint8_t displayPage = 0; // 0 = Live T/H, 1 = Dew Point & Min/Max
+
+// Computes Dew Point (C) using the Magnus-Tetens approximation (b=17.62, c=243.12 C)
+float computeDewPoint(float tempC, float rh) {
+  if (rh <= 0.0f) return tempC;
+  const float b = 17.62f;
+  const float c = 243.12f;
+  float gamma = log(rh / 100.0f) + (b * tempC) / (c + tempC);
+  return (c * gamma) / (b - gamma);
+}
+
+void renderLCD() {
+  if (!hasValidReading) {
+    lcd.setCursor(0, 0);
+    lcd.print(F("Waiting for     "));
+    lcd.setCursor(0, 1);
+    lcd.print(F("DHT11 sensor... "));
+    return;
+  }
+
+  if (displayPage == 0) {
+    // Page 0: Live Temperature + Humidity with custom icons
+    lcd.setCursor(0, 0);
+    lcd.write(0); // Thermometer icon
+    lcd.print(F(" Temp: "));
+    lcd.print(lastTempC, 1);
+    lcd.print((char)223);
+    lcd.print(F("C    "));
+
+    lcd.setCursor(0, 1);
+    lcd.write(1); // Droplet icon
+    lcd.print(F(" Hum : "));
+    lcd.print(lastHumidity, 1);
+    lcd.print(F("%    "));
+  } else {
+    // Page 1: Dew Point + Session Min/Max Temperature
+    lcd.setCursor(0, 0);
+    lcd.print(F("Dew:"));
+    lcd.print(lastDewPointC, 1);
+    lcd.print((char)223);
+    lcd.print(F("C HI:"));
+    lcd.print(lastHeatIndexC, 0);
+    lcd.print((char)223);
+    lcd.print(F("C "));
+
+    lcd.setCursor(0, 1);
+    lcd.print(F("Min:"));
+    lcd.print(minTempC, 0);
+    lcd.print(F("C Max:"));
+    lcd.print(maxTempC, 0);
+    lcd.print(F("C   "));
+  }
+}
+
+void setup() {
+  Serial.begin(9600);
   lcd.begin();
   lcd.backlight();
+  lcd.createChar(0, iconTemp);
+  lcd.createChar(1, iconDrop);
 
-  // Show a startup splash message on Row 0 and Row 1
-  // F("...") stores text in Flash memory instead of RAM to save memory
   lcd.setCursor(0, 0);
-  lcd.print(F("Initializing..."));
+  lcd.print(F("Climate Station "));
   lcd.setCursor(0, 1);
-  lcd.print(F("DHT11 & I2C LCD"));
+  lcd.print(F("Calibrating...  "));
 
-  // Start communication with the DHT11 sensor
   dht.begin();
-
-  // Wait 2 seconds so the DHT11 sensor can stabilize after power-on
-  delay(2000);
-
-  // Erase the startup message before displaying live measurements
-  lcd.clear();
+  lastSampleAt = millis();
+  lastPageSwitchAt = millis();
 }
 
 void loop() {
-  // Read temperature in degrees Celsius (takes ~250ms inside the DHT library)
-  float temperature = dht.readTemperature();
+  unsigned long now = millis();
 
-  // Read relative humidity as a percentage (0% to 100%)
-  float humidity = dht.readHumidity();
+  // 1. Sample DHT11 every 2 seconds without freezing the microcontroller
+  if (now - lastSampleAt >= SAMPLE_PERIOD_MS) {
+    lastSampleAt = now;
 
-  // Check if either reading failed (isnan = "Is Not a Number")
-  if (isnan(temperature) || isnan(humidity)) {
-    lcd.setCursor(0, 0);
-    lcd.print(F("Sensor Error!   "));
-    lcd.setCursor(0, 1);
-    lcd.print(F("Check DHT11 wire"));
-    Serial.println(F("Failed to read from DHT11 sensor!"));
-  } else {
-    // Print Temperature on the first line (Row 0, Column 0)
-    lcd.setCursor(0, 0);
-    lcd.print(F("Temp: "));
-    lcd.print(temperature, 1); // Print with 1 decimal place
-    lcd.print((char)223);      // ASCII/LCD code 223 prints the degree symbol (°)
-    lcd.print(F("C    "));     // Trailing spaces erase leftover characters
+    float t = dht.readTemperature();
+    float h = dht.readHumidity();
 
-    // Print Humidity on the second line (Row 1, Column 0)
-    lcd.setCursor(0, 1);
-    lcd.print(F("Humidity: "));
-    lcd.print(humidity, 1);
-    lcd.print(F("%  "));
+    if (isnan(t) || isnan(h)) {
+      consecutiveErrors++;
+      Serial.print(F("[WARN] DHT11 read glitch #"));
+      Serial.println(consecutiveErrors);
 
-    // Also log the values to the Serial Monitor
-    Serial.print(F("Temperature: "));
-    Serial.print(temperature);
-    Serial.print(F(" C | Humidity: "));
-    Serial.print(humidity);
-    Serial.println(F(" %"));
+      if (consecutiveErrors >= 3) {
+        lcd.setCursor(0, 0);
+        lcd.print(F("Sensor Fault!   "));
+        lcd.setCursor(0, 1);
+        lcd.print(F("Check Pin D2    "));
+      }
+    } else {
+      consecutiveErrors = 0;
+      hasValidReading = true;
+      lastTempC = t;
+      lastHumidity = h;
+      lastHeatIndexC = dht.computeHeatIndex(t, h, false); // false = Celsius
+      lastDewPointC = computeDewPoint(t, h);
+
+      if (t < minTempC) minTempC = t;
+      if (t > maxTempC) maxTempC = t;
+
+      // Print full psychrometric telemetry line
+      Serial.print(F("T=")); Serial.print(lastTempC, 1);
+      Serial.print(F("C | RH=")); Serial.print(lastHumidity, 1);
+      Serial.print(F("% | FeelsLike=")); Serial.print(lastHeatIndexC, 1);
+      Serial.print(F("C | DewPt=")); Serial.print(lastDewPointC, 1);
+      Serial.println(F("C"));
+
+      renderLCD();
+    }
   }
 
-  // DHT11 can only be sampled reliably once every 1-2 seconds
-  delay(2000);
+  // 2. Cycle display pages smoothly every 4 seconds
+  if (hasValidReading && consecutiveErrors < 3 && (now - lastPageSwitchAt >= PAGE_PERIOD_MS)) {
+    lastPageSwitchAt = now;
+    displayPage = (displayPage + 1) % 2;
+    renderLCD();
+  }
 }

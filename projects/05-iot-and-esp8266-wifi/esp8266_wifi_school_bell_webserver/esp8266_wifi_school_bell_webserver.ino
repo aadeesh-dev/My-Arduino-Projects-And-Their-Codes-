@@ -1,138 +1,171 @@
 /*
   ==============================================================================
-  PROJECT: ESP8266 Wi-Fi Automatic School Bell Web Controller
+  PROJECT: ESP8266 Automatic School Bell (Non-Blocking Pulse Timer + JSON API)
   AUTHOR:  Aadeesh Jain
   BOARD:   NodeMCU 1.0 (ESP-12E Module) / ESP8266
-  LEVEL:   Intermediate
+  LEVEL:   Intermediate-Advanced IoT Actuator Safety Controller
   ==============================================================================
 
-  HOW IT WORKS:
-  Turns a NodeMCU ESP8266 into a glassmorphic web-controlled School Bell switch.
-  Connect your phone or school PC to the same Wi-Fi network, open the ESP8266's
-  IP address printed in Serial Monitor, and tap ON (`/bell-on`) or OFF
-  (`/bell-off`) to ring or silence a relay-controlled school bell (or test LED).
+  ENGINEERING HIGHLIGHTS:
+  - Non-Blocking Auto-Cutoff Ring Pulse (`/bell-ring`): Rings the school bell
+    for 3 seconds and automatically cuts power via `millis()`, preventing a
+    stuck-ON bell if Wi-Fi drops or a browser tab closes!
+  - Full `ESP8266WebServer` + JSON Status API (`/api/status`) + mDNS
+    (`http://schoolbell.local`).
+  - Live Glassmorphic Web UI with instant `fetch()` updates and ON/OFF/PULSE
+    controls (no page flicker).
 
   WIRING GUIDE (WHERE TO JOIN EACH WIRE):
   ------------------------------------------------------------------------------
   Component Pin            -> Connect To NodeMCU ESP8266 Pin
   ------------------------------------------------------------------------------
-  Relay Module IN / LED(+) -> D3 (GPIO 0) [Note: keep D3 floating/HIGH at boot!]
-  Relay Module VCC / LED(-) -> 3V3 or 5V Vin (for 5V relay) / GND
-  Relay COM & NO           -> Wired in series with the AC/DC School Bell power
+  Relay Module IN / LED(+) -> D3 (GPIO 0) [Keep D3 floating/HIGH during boot]
+  Relay Module VCC / GND   -> 3V3 (or Vin) / GND
+  School Bell Load         -> Relay COM & NO contacts
   ------------------------------------------------------------------------------
-  Before uploading: Replace YOUR_WIFI_SSID and YOUR_WIFI_PASSWORD below!
-  Check `web_mockup/` in this folder for the standalone HTML/CSS/JS UI design!
 
   REQUIRED LIBRARIES:
-  - ESP8266WiFi (included with ESP8266 board package).
+  - ESP8266WiFi, ESP8266WebServer, ESP8266mDNS (included with ESP8266 board core).
   ==============================================================================
 */
 
-#include <ESP8266WiFi.h> // Provides WiFiClient and WiFiServer for ESP8266
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <ESP8266mDNS.h>
 
-// Replace with your Wi-Fi network name and password before flashing
 const char* ssid = "YOUR_WIFI_SSID";
 const char* password = "YOUR_WIFI_PASSWORD";
 
-#define BELL D3 // GPIO 0 controls the Bell Relay (or indicator LED for bench testing)
+#define BELL_PIN D3 // GPIO 0
 
-// Create a raw TCP HTTP server listening on Port 80
-WiFiServer server(80);
+const unsigned long DEFAULT_RING_MS = 3000UL;
+const unsigned long MAX_MANUAL_ON_MS = 30000UL; // 30s safety cap if left ON manually
+
+ESP8266WebServer server(80);
+
+bool bellActive = false;
+bool pulseMode = false;
+unsigned long bellStartedAt = 0;
+unsigned long bellDurationMs = DEFAULT_RING_MS;
+unsigned long lastWifiCheckAt = 0;
+
+void setBell(bool on, bool timedPulse, unsigned long durationMs) {
+  bellActive = on;
+  pulseMode = timedPulse;
+  bellStartedAt = millis();
+  bellDurationMs = durationMs;
+  digitalWrite(BELL_PIN, on ? HIGH : LOW);
+  Serial.println(on ? (timedPulse ? F("[BELL] Pulsing...") : F("[BELL] Manual ON"))
+                    : F("[BELL] OFF"));
+}
+
+void sendStatusJson() {
+  unsigned long remainingMs = 0;
+  if (bellActive) {
+    unsigned long elapsed = millis() - bellStartedAt;
+    remainingMs = (elapsed < bellDurationMs) ? (bellDurationMs - elapsed) : 0;
+  }
+  String json = "{";
+  json += "\"active\":" + String(bellActive ? "true" : "false") + ",";
+  json += "\"pulse\":" + String(pulseMode ? "true" : "false") + ",";
+  json += "\"remaining_ms\":" + String(remainingMs);
+  json += "}";
+  server.send(200, "application/json", json);
+}
+
+void handleRoot() {
+  static const char HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Automatic School Bell</title>
+  <style>
+    *{margin:0;padding:0;box-sizing:border-box;font-family:system-ui,sans-serif}
+    body{height:100vh;background:linear-gradient(135deg,#1878ff,#4e4edb,#00ffd5);display:flex;align-items:center;justify-content:center}
+    .app{width:min(380px,90vw);padding:28px;background:rgba(255,255,255,.15);backdrop-filter:blur(10px);border-radius:28px;border:1px solid rgba(255,255,255,.3);box-shadow:0 12px 36px rgba(31,38,135,.35);text-align:center;color:#fff}
+    h2{margin-bottom:8px;color:#0f172a}
+    .badge{display:inline-block;padding:6px 14px;border-radius:999px;font-weight:700;font-size:.85rem;margin-bottom:20px;background:rgba(15,23,42,.25)}
+    .badge.ringing{background:#ef4444;color:#fff}
+    .btns{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+    button{border:none;border-radius:999px;padding:14px 22px;font-size:1rem;font-weight:700;cursor:pointer;color:#0f172a;background:#00ffa2;box-shadow:0 4px 16px rgba(0,0,0,.15)}
+    button.off{background:#f8fafc}
+    button.pulse{background:#fde047}
+  </style>
+</head>
+<body>
+  <div class="app">
+    <h2>Automatic School Bell</h2>
+    <div class="badge" id="st">Status: IDLE</div>
+    <div class="btns">
+      <button onclick="hit('/bell-on')">ON</button>
+      <button class="pulse" onclick="hit('/bell-ring')">Ring 3s</button>
+      <button class="off" onclick="hit('/bell-off')">OFF</button>
+    </div>
+  </div>
+  <script>
+    function render(d){
+      const el = document.getElementById('st');
+      el.textContent = d.active ? (d.pulse ? `RINGING (${(d.remaining_ms/1000).toFixed(1)}s)` : 'Status: RINGING (Manual)') : 'Status: IDLE';
+      el.className = 'badge' + (d.active ? ' ringing' : '');
+    }
+    async function hit(path){ const r = await fetch(path); render(await r.json()); }
+    hit('/api/status'); setInterval(()=>hit('/api/status'), 1000);
+  </script>
+</body>
+</html>
+)rawliteral";
+  server.send_P(200, "text/html", HTML);
+}
 
 void setup() {
-  // Start Serial Monitor at 115200 baud to inspect connection status and IP
   Serial.begin(115200);
+  pinMode(BELL_PIN, OUTPUT);
+  digitalWrite(BELL_PIN, LOW);
 
-  // Configure BELL pin as an output and keep the bell OFF initially
-  pinMode(BELL, OUTPUT);
-  digitalWrite(BELL, LOW);
-
-  Serial.println();
-  Serial.print(F("Connecting to "));
-  Serial.println(ssid);
-
-  // Start Wi-Fi connection in Station mode
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
   WiFi.begin(ssid, password);
 
-  // Wait until the ESP8266 connects to your router
+  Serial.print(F("Connecting to Wi-Fi"));
   while (WiFi.status() != WL_CONNECTED) {
     delay(500);
-    Serial.print(".");
+    Serial.print('.');
+  }
+  Serial.printf("\n[WIFI] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
+
+  if (MDNS.begin("schoolbell")) {
+    Serial.println(F("[mDNS] http://schoolbell.local"));
   }
 
-  Serial.println();
-  Serial.println(F("Wi-Fi connected!"));
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/api/status", HTTP_GET, sendStatusJson);
+  server.on("/bell-on", HTTP_GET, []() { setBell(true, false, MAX_MANUAL_ON_MS); sendStatusJson(); });
+  server.on("/bell-off", HTTP_GET, []() { setBell(false, false, 0); sendStatusJson(); });
+  server.on("/bell-ring", HTTP_GET, []() {
+    unsigned long sec = server.hasArg("sec") ? constrain(server.arg("sec").toInt(), 1, 15) : 3;
+    setBell(true, true, sec * 1000UL);
+    sendStatusJson();
+  });
 
-  // Start the HTTP server and print the URL to open in a browser
   server.begin();
-  Serial.print(F("Server started! Open http://"));
-  Serial.println(WiFi.localIP());
 }
 
 void loop() {
-  // Check if a web browser has connected to our ESP8266 server
-  WiFiClient client = server.available();
-  if (!client) {
-    return; // No client right now; exit loop() and try again immediately
+  unsigned long now = millis();
+
+  // Safety & pulse auto-cutoff timer
+  if (bellActive && (now - bellStartedAt >= bellDurationMs)) {
+    setBell(false, false, 0);
+    Serial.println(F("[SAFETY/PULSE] Auto-cutoff bell OFF."));
   }
 
-  Serial.println(F("New client connected"));
-
-  // Wait briefly until the client sends its HTTP request line
-  while (!client.available()) {
-    delay(1);
+  if (now - lastWifiCheckAt >= 10000UL) {
+    lastWifiCheckAt = now;
+    if (WiFi.status() != WL_CONNECTED) WiFi.reconnect();
   }
 
-  // Read the first line of the HTTP request (e.g., "GET /bell-on HTTP/1.1")
-  String req = client.readStringUntil('\r');
-  Serial.println(req);
-  client.flush();
-
-  // Check which route the user clicked and control the Bell pin accordingly
-  if (req.indexOf("/bell-on") != -1) {
-    digitalWrite(BELL, HIGH);
-    Serial.println(F("Bell ON"));
-  } else if (req.indexOf("/bell-off") != -1) {
-    digitalWrite(BELL, LOW);
-    Serial.println(F("Bell OFF"));
-  }
-
-  // Send standard HTTP 200 response headers (blank line separates headers from HTML)
-  client.println("HTTP/1.1 200 OK");
-  client.println("Content-Type: text/html");
-  client.println("Connection: close");
-  client.println();
-
-  // Send the styled Glassmorphic School Bell web dashboard HTML
-  client.println("<!DOCTYPE html>");
-  client.println("<html lang='en'>");
-  client.println("<head>");
-  client.println("<meta charset='UTF-8'>");
-  client.println("<meta name='viewport' content='width=device-width, initial-scale=1.0'>");
-  client.println("<title>Automatic School Bell</title>");
-  client.println("</head>");
-  client.println("<body style='height:100vh;width:100vw;background:linear-gradient(135deg,rgb(24,120,255),rgb(78,78,219),rgb(0,255,213));display:flex;align-items:center;justify-content:center;margin:0;padding:0;box-sizing:border-box;font-family:sans-serif;'>");
-  client.println("<div class='circle_1' style='position:absolute;right:26vw;top:12vh;height:30vh;width:30vh;border-radius:50%;background-color:#eb4b98;'></div>");
-  client.println("<div class='circle_2' style='position:absolute;left:30vw;top:68vh;height:20vh;width:20vh;background-color:rgb(0,255,183);border-radius:50%;z-index:0;'></div>");
-  client.println("<div class='app' style='position:relative;z-index:1;height:60vh;min-width:300px;width:32vw;background:rgba(255,255,255,0.12);box-shadow:0 8px 32px 0 rgba(31,38,135,0.37);backdrop-filter:blur(8px);border-radius:36px;border:1px solid rgba(255,255,255,0.25);'>");
-  client.println("<div class='header' style='height:25%;width:100%;background:rgba(255,255,255,0.1);border-radius:36px;color:#1111aa;display:flex;align-items:center;justify-content:center;font-size:1.1rem;'>");
-  client.println("<h2>Automatic School Bell</h2>");
-  client.println("</div>");
-  client.println("<div class='main' style='height:75%;width:100%;display:flex;align-items:center;justify-content:center;gap:20px;'>");
-  client.println("<a href='/bell-on' style='text-decoration:none;'><button id='onButton' style='border-radius:999px;height:64px;width:130px;background:rgb(0,255,162);color:#1111aa;font-size:1rem;font-weight:bold;cursor:pointer;border:none;'>ON</button></a>");
-  client.println("<a href='/bell-off' style='text-decoration:none;'><button id='offButton' style='border-radius:999px;height:64px;width:130px;background:rgb(0,255,162);color:#1111aa;font-size:1rem;font-weight:bold;cursor:pointer;border:none;'>OFF</button></a>");
-  client.println("</div>");
-  client.println("</div>");
-  client.println("<script>");
-  client.println("// Automatic Bell Project | Aadeesh Jain");
-  client.println("let bellOnButton = document.querySelector('#onButton');");
-  client.println("let bellOffButton = document.querySelector('#offButton');");
-  client.println("bellOnButton.addEventListener('click', () => console.log('Bell is ON'));");
-  client.println("bellOffButton.addEventListener('click', () => console.log('Bell is OFF'));");
-  client.println("</script>");
-  client.println("</body>");
-  client.println("</html>");
-
-  delay(1);
-  Serial.println(F("Client disconnected\n"));
+  MDNS.update();
+  server.handleClient();
 }

@@ -1,179 +1,262 @@
 /*
   ==============================================================================
-  PROJECT: Smart RFID Door Lock with Servo & Status LEDs
+  PROJECT: Smart RFID Door Lock (EEPROM Persistence + Brute-Force Lockout FSM)
   BOARD:   Arduino Uno / Nano
-  LEVEL:   Intermediate
+  LEVEL:   Intermediate -> Advanced Embedded Security Architecture
   ==============================================================================
 
-  HOW IT WORKS:
-  An MFRC522 RFID reader scans 13.56 MHz RFID cards/keyfobs over the SPI bus.
-  - Authorized card: Flashes the Green LED, moves the servo to 100 degrees
-    (unlocked), and automatically re-locks to 0 degrees after 5 seconds.
-  - Unauthorized card: Flashes the Red LED and keeps the door locked.
+  ENGINEERING HIGHLIGHTS:
+  - EEPROM Persistent Key Database: Authorized 4-byte RFID UIDs survive power
+    loss! Seeds your 2 default cards on first boot, and supports live Serial
+    commands: `LIST`, `ADD <uid>`, `CLEAR` (reset to defaults).
+  - 3-Strike Brute-Force Lockout FSM: 3 consecutive unknown card taps trigger a
+    15-second security lockout with non-blocking Red LED warning strobe.
+  - Smooth Servo Deadbolt Easing + Non-Blocking Auto-Relock (5 seconds).
 
   WIRING GUIDE (WHERE TO JOIN EACH WIRE):
   ------------------------------------------------------------------------------
   Component Pin            -> Connect To Arduino Uno/Nano Pin
   ------------------------------------------------------------------------------
-  RC522 3.3V               -> 3.3V  (IMPORTANT: Do NOT connect RC522 to 5V!)
+  RC522 3.3V               -> 3.3V  (IMPORTANT: Never wire RC522 to 5V!)
   RC522 GND                -> GND
   RC522 RST                -> Digital Pin 9
   RC522 SDA (SS)           -> Digital Pin 10
-  RC522 MOSI               -> Digital Pin 11 (Hardware SPI MOSI)
-  RC522 MISO               -> Digital Pin 12 (Hardware SPI MISO)
-  RC522 SCK                -> Digital Pin 13 (Hardware SPI SCK)
-  RC522 IRQ                -> Leave disconnected
+  RC522 MOSI               -> Digital Pin 11
+  RC522 MISO               -> Digital Pin 12
+  RC522 SCK                -> Digital Pin 13
   Servo Signal (Orange)    -> Digital Pin 3
-  Servo VCC (Red)          -> 5V
-  Servo GND (Brown)        -> GND
-  Red LED (+)              -> Digital Pin 5 (via a 220 Ohm resistor)
-  Red LED (-)              -> GND
-  Green LED (+)            -> Digital Pin 6 (via a 220 Ohm resistor)
-  Green LED (-)            -> GND
+  Servo VCC / GND          -> 5V / GND
+  Red LED (+)              -> Digital Pin 5 (via 220 Ohm resistor) -> GND
+  Green LED (+)            -> Digital Pin 6 (via 220 Ohm resistor) -> GND
   ------------------------------------------------------------------------------
-  Tip: Scan a new card and check Serial Monitor (9600 baud) to see its ID,
-  then add that ID string to the `accessGranted` array below!
 
   REQUIRED LIBRARIES:
-  - SPI (built into Arduino IDE)
-  - Servo (built into Arduino IDE)
+  - SPI, Servo, EEPROM (built into Arduino IDE)
   - RFID (included in this repository's `libraries/RFID/` folder)
   ==============================================================================
 */
 
-#include <SPI.h>   // Built-in library for SPI bus communication (Pins 11, 12, 13)
-#include <RFID.h>  // RC522 RFID library (uses Pins 10 for SDA/SS and 9 for RST)
-#include <Servo.h> // Built-in library to rotate the door lock servo
+#include <SPI.h>
+#include <RFID.h>
+#include <Servo.h>
+#include <EEPROM.h>
 
-// Initialize the RFID reader: SDA (Chip Select) on Pin 10, RST (Reset) on Pin 9
-RFID rfid(10, 9);
+RFID rfid(10, 9); // SDA/SS = Pin 10, RST = Pin 9
+unsigned char str[MAX_LEN];
 
-unsigned char status;
-unsigned char str[MAX_LEN]; // Buffer holding raw bytes read from the RFID tag (MAX_LEN = 16)
-
-// List of authorized RFID card IDs (replace with your own card IDs from Serial Monitor)
-String accessGranted[2] = {"15922114122", "439125403"};
-int accessGrantedSize = 2; // Total number of authorized cards in the array
-
-// Door lock servo and angle limits
 Servo lockServo;
-int lockPos = 0;     // 0 degrees = Door Locked
-int unlockPos = 100; // 100 degrees = Door Unlocked
-boolean locked = true;
+const int LOCK_POS = 0;
+const int UNLOCK_POS = 100;
+const uint8_t SERVO_PIN = 3;
+const uint8_t RED_LED_PIN = 5;
+const uint8_t GREEN_LED_PIN = 6;
 
-// Status LED pins
-int redLEDPin = 5;   // Blinks when access is denied
-int greenLEDPin = 6; // Blinks when access is granted
+// Security timing constants
+const unsigned long UNLOCK_DURATION_MS = 5000UL;
+const unsigned long LOCKOUT_DURATION_MS = 15000UL;
+const unsigned long CARD_COOLDOWN_MS = 1200UL;
+const uint8_t MAX_FAILED_ATTEMPTS = 3;
 
-// Non-blocking auto-relock timer variables
-unsigned long unlockTime = 0;             // Stores millis() timestamp when unlocked
-const unsigned long LOCK_DURATION = 5000; // Auto-lock delay: 5000 ms (5 seconds)
+// EEPROM layout: [MAGIC=0xA5][COUNT][UID_0 (16 chars)]...[UID_7 (16 chars)]
+const uint8_t EEPROM_MAGIC = 0xA5;
+const uint8_t MAX_CARDS = 8;
+const uint8_t UID_SLOT_SIZE = 16;
+
+enum LockState {
+  STATE_LOCKED,
+  STATE_UNLOCKED,
+  STATE_SECURITY_LOCKOUT
+};
+
+LockState lockState = STATE_LOCKED;
+uint8_t failedAttempts = 0;
+unsigned long stateTimerAt = 0;
+unsigned long lastCardScanAt = 0;
+unsigned long lastLedToggleAt = 0;
+bool lockoutLedState = false;
+
+int currentServoAngle = LOCK_POS;
+int targetServoAngle = LOCK_POS;
+unsigned long lastServoStepAt = 0;
+
+// Write a card UID string into EEPROM slot `idx`
+void saveCardSlot(uint8_t idx, const String &uid) {
+  int baseAddr = 2 + (idx * UID_SLOT_SIZE);
+  for (uint8_t i = 0; i < UID_SLOT_SIZE; i++) {
+    char c = (i < uid.length()) ? uid[i] : '\0';
+    EEPROM.update(baseAddr + i, (uint8_t)c);
+  }
+}
+
+// Read a card UID string from EEPROM slot `idx`
+String loadCardSlot(uint8_t idx) {
+  int baseAddr = 2 + (idx * UID_SLOT_SIZE);
+  String uid = "";
+  for (uint8_t i = 0; i < UID_SLOT_SIZE; i++) {
+    char c = (char)EEPROM.read(baseAddr + i);
+    if (c == '\0') break;
+    uid += c;
+  }
+  return uid;
+}
+
+uint8_t getCardCount() {
+  uint8_t count = EEPROM.read(1);
+  return (count <= MAX_CARDS) ? count : 0;
+}
+
+void seedDefaultCards() {
+  EEPROM.update(0, EEPROM_MAGIC);
+  EEPROM.update(1, 2);
+  saveCardSlot(0, "15922114122");
+  saveCardSlot(1, "439125403");
+}
+
+void initDatabase() {
+  if (EEPROM.read(0) != EEPROM_MAGIC || getCardCount() == 0) {
+    seedDefaultCards();
+    Serial.println(F("[EEPROM] Seeded default authorized UIDs."));
+  }
+}
+
+bool isCardAuthorized(const String &uid) {
+  uint8_t count = getCardCount();
+  for (uint8_t i = 0; i < count; i++) {
+    if (loadCardSlot(i) == uid) return true;
+  }
+  return false;
+}
+
+bool enrollCard(const String &uid) {
+  if (uid.length() == 0 || uid.length() >= UID_SLOT_SIZE) return false;
+  if (isCardAuthorized(uid)) return true;
+  uint8_t count = getCardCount();
+  if (count >= MAX_CARDS) return false;
+  saveCardSlot(count, uid);
+  EEPROM.update(1, count + 1);
+  return true;
+}
+
+void printAuthorizedCards() {
+  uint8_t count = getCardCount();
+  Serial.print(F("[DB] Authorized cards ("));
+  Serial.print(count);
+  Serial.println(F("):"));
+  for (uint8_t i = 0; i < count; i++) {
+    Serial.print(F("  #")); Serial.print(i + 1); Serial.print(F(": "));
+    Serial.println(loadCardSlot(i));
+  }
+}
+
+void updateServoSmooth(unsigned long now) {
+  if (currentServoAngle == targetServoAngle) return;
+  if (now - lastServoStepAt < 10UL) return;
+  lastServoStepAt = now;
+  currentServoAngle += (currentServoAngle < targetServoAngle) ? 1 : -1;
+  lockServo.write(currentServoAngle);
+}
+
+void handleSerialCommands() {
+  if (!Serial.available()) return;
+  String cmd = Serial.readStringUntil('\n');
+  cmd.trim();
+  if (cmd == "LIST") {
+    printAuthorizedCards();
+  } else if (cmd.startsWith("ADD ")) {
+    String uid = cmd.substring(4);
+    uid.trim();
+    Serial.println(enrollCard(uid) ? F("[DB] Card enrolled!") : F("[DB] Enroll failed (full or invalid)."));
+  } else if (cmd == "RESET") {
+    seedDefaultCards();
+    Serial.println(F("[DB] Reset EEPROM to default cards."));
+  }
+}
 
 void setup() {
-  // Start Serial Monitor at 9600 baud so we can read card IDs and status logs
   Serial.begin(9600);
-  Serial.println(F("Initializing RFID Door Lock..."));
-
-  // Start the SPI bus and initialize the RC522 RFID module
   SPI.begin();
   rfid.init();
+  initDatabase();
 
-  // Configure LED pins as outputs and run a quick startup blink test
-  pinMode(redLEDPin, OUTPUT);
-  pinMode(greenLEDPin, OUTPUT);
-  digitalWrite(redLEDPin, HIGH);
-  delay(200);
-  digitalWrite(greenLEDPin, HIGH);
-  delay(200);
-  digitalWrite(redLEDPin, LOW);
-  delay(200);
-  digitalWrite(greenLEDPin, LOW);
+  pinMode(RED_LED_PIN, OUTPUT);
+  pinMode(GREEN_LED_PIN, OUTPUT);
+  digitalWrite(RED_LED_PIN, LOW);
+  digitalWrite(GREEN_LED_PIN, LOW);
 
-  // Attach the servo on Pin 3 and move it to the locked position
-  lockServo.attach(3);
-  lockServo.write(lockPos);
+  lockServo.attach(SERVO_PIN);
+  lockServo.write(LOCK_POS);
 
-  Serial.println(F("Ready! Place an RFID card or tag near the reader..."));
+  Serial.println(F("[INIT] Security-Grade RFID Lock Ready."));
+  Serial.println(F("Serial Admin Commands: LIST | ADD <card_id> | RESET"));
+  printAuthorizedCards();
 }
 
 void loop() {
-  // 1. Check if an RFID card/tag is present in the reader's RF field
-  if (rfid.findCard(PICC_REQIDL, str) == MI_OK) {
-    Serial.println(F("Card detected!"));
-    String cardId = ""; // Will store the card's unique ID as text
+  unsigned long now = millis();
+  handleSerialCommands();
+  updateServoSmooth(now);
 
-    // 2. Run anti-collision to read the 4-byte serial number cleanly
+  // State timeouts & LED status feedback
+  if (lockState == STATE_UNLOCKED && (now - stateTimerAt >= UNLOCK_DURATION_MS)) {
+    targetServoAngle = LOCK_POS;
+    lockState = STATE_LOCKED;
+    digitalWrite(GREEN_LED_PIN, LOW);
+    Serial.println(F("[AUTO-LOCK] 5s elapsed -> Door LOCKED."));
+  } else if (lockState == STATE_SECURITY_LOCKOUT) {
+    if (now - lastLedToggleAt >= 150UL) {
+      lastLedToggleAt = now;
+      lockoutLedState = !lockoutLedState;
+      digitalWrite(RED_LED_PIN, lockoutLedState ? HIGH : LOW);
+    }
+    if (now - stateTimerAt >= LOCKOUT_DURATION_MS) {
+      lockState = STATE_LOCKED;
+      failedAttempts = 0;
+      digitalWrite(RED_LED_PIN, LOW);
+      Serial.println(F("[SECURITY] Lockout expired -> System re-armed."));
+    }
+    return; // Ignore RFID scans during active lockout
+  }
+
+  // Poll RC522 RFID reader with tap cooldown
+  if ((now - lastCardScanAt >= CARD_COOLDOWN_MS) && rfid.findCard(PICC_REQIDL, str) == MI_OK) {
     if (rfid.anticoll(str) == MI_OK) {
-      Serial.print(F("Card ID: "));
+      lastCardScanAt = now;
+      String cardId = "";
       for (int i = 0; i < 4; i++) {
-        // Convert each byte's upper and lower 4-bit nibbles into decimal digits
-        cardId = cardId + (0x0F & (str[i] >> 4));
-        cardId = cardId + (0x0F & str[i]);
+        cardId += (0x0F & (str[i] >> 4));
+        cardId += (0x0F & str[i]);
       }
+
+      Serial.print(F("[SCAN] Card UID: "));
       Serial.println(cardId);
 
-      // 3. Verify whether this card ID is in our authorized list
-      checkAccess(cardId);
-    }
+      if (isCardAuthorized(cardId)) {
+        failedAttempts = 0;
+        lockState = STATE_UNLOCKED;
+        stateTimerAt = now;
+        targetServoAngle = UNLOCK_POS;
+        digitalWrite(RED_LED_PIN, LOW);
+        digitalWrite(GREEN_LED_PIN, HIGH);
+        Serial.println(F("[ACCESS GRANTED] Unlocking for 5 seconds."));
+      } else {
+        failedAttempts++;
+        Serial.print(F("[ACCESS DENIED] Attempt "));
+        Serial.print(failedAttempts);
+        Serial.print('/');
+        Serial.println(MAX_FAILED_ATTEMPTS);
 
-    // Lock onto this card temporarily so a single tap isn't read multiple times
-    rfid.selectTag(str);
-  }
-
-  // 4. Auto-relock: if unlocked and 5 seconds have passed, rotate servo back to 0°
-  if (locked == false && millis() - unlockTime >= LOCK_DURATION) {
-    lockServo.write(lockPos);
-    locked = true;
-    Serial.println(F("5 seconds elapsed -> Locking door automatically..."));
-    digitalWrite(greenLEDPin, LOW);
-  }
-
-  // Put the current card into halt state until it is removed and tapped again
-  rfid.halt();
-}
-
-// Helper function that checks if `cardId` matches any entry in `accessGranted[]`
-void checkAccess(String cardId) {
-  boolean granted = false;
-
-  // Loop through every authorized card ID
-  for (int i = 0; i <= (accessGrantedSize - 1); i++) {
-    if (accessGranted[i] == cardId) {
-      Serial.println(F("Access Granted!"));
-      granted = true;
-
-      // Unlock only if the door is currently locked
-      if (locked == true) {
-        lockServo.write(unlockPos);
-        locked = false;
-        unlockTime = millis(); // Record exact timestamp of unlock
-        Serial.println(F("Unlocking door for 5 seconds..."));
-
-        // Blink Green LED twice to confirm unlock
-        digitalWrite(greenLEDPin, HIGH);
+        digitalWrite(RED_LED_PIN, HIGH);
         delay(200);
-        digitalWrite(greenLEDPin, LOW);
-        delay(200);
-        digitalWrite(greenLEDPin, HIGH);
-        delay(200);
-        digitalWrite(greenLEDPin, LOW);
-        delay(200);
+        digitalWrite(RED_LED_PIN, LOW);
+
+        if (failedAttempts >= MAX_FAILED_ATTEMPTS) {
+          lockState = STATE_SECURITY_LOCKOUT;
+          stateTimerAt = now;
+          Serial.println(F("[LOCKOUT] Too many failed taps! Locked for 15 seconds."));
+        }
       }
     }
+    rfid.selectTag(str);
   }
-
-  // If no match was found in the authorized list, deny access
-  if (!granted) {
-    Serial.println(F("Access Denied! Unknown card."));
-
-    // Blink Red LED twice to signal rejection
-    digitalWrite(redLEDPin, HIGH);
-    delay(200);
-    digitalWrite(redLEDPin, LOW);
-    delay(200);
-    digitalWrite(redLEDPin, HIGH);
-    delay(200);
-    digitalWrite(redLEDPin, LOW);
-    delay(200);
-  }
+  rfid.halt();
 }

@@ -1,15 +1,17 @@
 /*
   ==============================================================================
-  PROJECT: ESP8266 BMP280 Live Weather Web Server (Temp, Pressure & Altitude)
+  PROJECT: ESP8266 BMP280 Live Weather Station (JSON REST API + Live Fetch UI)
   BOARD:   NodeMCU 1.0 (ESP-12E Module) / ESP8266
-  LEVEL:   Intermediate
+  LEVEL:   Intermediate-Advanced IoT Telemetry
   ==============================================================================
 
-  HOW IT WORKS:
-  Connects your ESP8266 NodeMCU to Wi-Fi and starts an HTTP web server on Port 80.
-  Whenever you open the ESP8266's IP address in a phone or laptop browser, it
-  reads Temperature (C), Barometric Pressure (hPa), and estimated Altitude (m)
-  from a BMP280 sensor over I2C and serves a styled live HTML dashboard.
+  ENGINEERING HIGHLIGHTS:
+  - Live JSON REST Endpoint (`GET /api/telemetry`): Returns Temperature (C),
+    Pressure (hPa), Altitude (m), Barometric Trend (Rising/Steady/Falling),
+    Wi-Fi RSSI (dBm), Uptime (s), and Sensor Health.
+  - Zero-Flicker Live Dashboard: Browser updates values every 2 seconds via
+    `fetch('/api/telemetry')` without reloading the entire HTML page!
+  - mDNS Discovery (`http://bmp280station.local`) + Wi-Fi Reconnect Watchdog.
 
   WIRING GUIDE (WHERE TO JOIN EACH WIRE):
   ------------------------------------------------------------------------------
@@ -17,155 +19,164 @@
   ------------------------------------------------------------------------------
   VCC                      -> 3V3  (IMPORTANT: BMP280 is a 3.3V sensor!)
   GND                      -> GND
-  SCL (Clock)              -> D1 (GPIO 5 - ESP8266 hardware I2C SCL)
-  SDA (Data)               -> D2 (GPIO 4 - ESP8266 hardware I2C SDA)
-  CSB                      -> Leave disconnected (or tie to 3V3 for I2C mode)
-  SDO                      -> GND for I2C address 0x76 (or 3V3 for 0x77)
+  SCL (Clock)              -> D1 (GPIO 5)
+  SDA (Data)               -> D2 (GPIO 4)
+  SDO                      -> GND for address 0x76 (3V3 for 0x77)
   ------------------------------------------------------------------------------
-  Before uploading: Replace YOUR_WIFI_SSID and YOUR_WIFI_PASSWORD below!
 
-  REQUIRED LIBRARIES (Install from Arduino Library Manager + ESP8266 Board Core):
-  - ESP8266WebServer & Wire (included with ESP8266 board package)
-  - Adafruit BMP280 Library
-  - Adafruit Unified Sensor
+  REQUIRED LIBRARIES (Install from Arduino Library Manager + ESP8266 Core):
+  - ESP8266WebServer, ESP8266mDNS, Wire (included with ESP8266 board core)
+  - Adafruit BMP280 Library + Adafruit Unified Sensor
   ==============================================================================
 */
 
-#include <ESP8266WebServer.h> // Creates an HTTP web server on the ESP8266
-#include <Wire.h>             // Enables I2C communication with the BMP280 sensor
-#include <Adafruit_Sensor.h>  // Unified sensor base library required by Adafruit drivers
-#include <Adafruit_BMP280.h>  // Driver library for the Bosch BMP280 pressure/temp sensor
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <ESP8266mDNS.h>
+#include <Wire.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_BMP280.h>
 
-// Standard sea-level atmospheric pressure in hPa (used to estimate altitude)
-#define SEALEVELPRESSURE_HPA (1013.25)
+#define SEALEVELPRESSURE_HPA (1013.25F)
 
-// Create the BMP280 sensor object in I2C mode
-Adafruit_BMP280 bmp;
-
-// Variables to hold sensor measurements
-float temperature, pressure, altitude;
-
-// Wi-Fi credentials (replace with your own network name and password)
 const char* ssid = "YOUR_WIFI_SSID";
 const char* password = "YOUR_WIFI_PASSWORD";
 
-// Create an HTTP web server listening on standard port 80
+Adafruit_BMP280 bmp;
 ESP8266WebServer server(80);
 
+bool sensorReady = false;
+float emaTemp = 0.0f;
+float emaPressure = 1013.25f;
+float baselinePressure = 1013.25f;
+unsigned long lastSampleAt = 0;
+unsigned long lastWifiCheckAt = 0;
+
+void sampleSensor() {
+  if (!sensorReady) {
+    sensorReady = bmp.begin(0x76) || bmp.begin(0x77);
+    if (!sensorReady) return;
+    emaTemp = bmp.readTemperature();
+    emaPressure = bmp.readPressure() / 100.0F;
+    baselinePressure = emaPressure;
+    return;
+  }
+
+  float t = bmp.readTemperature();
+  float p = bmp.readPressure() / 100.0F;
+  if (!isnan(t) && !isnan(p) && p > 300.0f && p < 1200.0f) {
+    emaTemp = (0.30f * t) + (0.70f * emaTemp);
+    emaPressure = (0.25f * p) + (0.75f * emaPressure);
+    // Slowly track long-term baseline for barometric weather trend
+    baselinePressure = (0.01f * emaPressure) + (0.99f * baselinePressure);
+  }
+}
+
+const char* getPressureTrend() {
+  float delta = emaPressure - baselinePressure;
+  if (delta > 0.4f) return "Rising (Fair Weather)";
+  if (delta < -0.4f) return "Falling (Rain Likely)";
+  return "Steady";
+}
+
+void handleTelemetryJson() {
+  sampleSensor();
+  float altitude = sensorReady ? bmp.readAltitude(SEALEVELPRESSURE_HPA) : 0.0f;
+  String json = "{";
+  json += "\"online\":" + String(sensorReady ? "true" : "false") + ",";
+  json += "\"temperature_c\":" + String(emaTemp, 2) + ",";
+  json += "\"pressure_hpa\":" + String(emaPressure, 2) + ",";
+  json += "\"altitude_m\":" + String(altitude, 1) + ",";
+  json += "\"trend\":\"" + String(getPressureTrend()) + "\",";
+  json += "\"rssi_dbm\":" + String(WiFi.RSSI()) + ",";
+  json += "\"uptime_s\":" + String(millis() / 1000UL);
+  json += "}";
+  server.send(200, "application/json", json);
+}
+
+void handleRoot() {
+  static const char HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ESP8266 BMP280 Telemetry</title>
+  <style>
+    body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px;text-align:center}
+    h1{font-weight:600;margin-bottom:6px}
+    .sub{color:#94a3b8;font-size:.9rem;margin-bottom:24px}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px;max-width:760px;margin:0 auto}
+    .card{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:20px}
+    .label{color:#94a3b8;font-size:.85rem;text-transform:uppercase;letter-spacing:.05em}
+    .val{font-size:2.2rem;font-weight:700;margin:8px 0}
+    .temp{color:#fb923c}.pres{color:#38bdf8}.alt{color:#c084fc}.trd{color:#34d399;font-size:1.1rem}
+  </style>
+</head>
+<body>
+  <h1>BMP280 Weather Telemetry</h1>
+  <div class="sub" id="meta">Connecting...</div>
+  <div class="grid">
+    <div class="card"><div class="label">Temperature</div><div class="val temp" id="t">--</div></div>
+    <div class="card"><div class="label">Pressure</div><div class="val pres" id="p">--</div></div>
+    <div class="card"><div class="label">Altitude</div><div class="val alt" id="a">--</div></div>
+    <div class="card"><div class="label">Barometer Trend</div><div class="val trd" id="tr">--</div></div>
+  </div>
+  <script>
+    async function refresh(){
+      try{
+        const r = await fetch('/api/telemetry');
+        const d = await r.json();
+        document.getElementById('t').textContent = d.online ? d.temperature_c.toFixed(1)+' °C' : 'ERR';
+        document.getElementById('p').textContent = d.online ? d.pressure_hpa.toFixed(1)+' hPa' : 'ERR';
+        document.getElementById('a').textContent = d.online ? d.altitude_m.toFixed(1)+' m' : 'ERR';
+        document.getElementById('tr').textContent = d.trend;
+        document.getElementById('meta').textContent = `RSSI: ${d.rssi_dbm} dBm · Uptime: ${d.uptime_s}s`;
+      }catch(e){ document.getElementById('meta').textContent = 'Reconnecting...'; }
+    }
+    refresh(); setInterval(refresh, 2000);
+  </script>
+</body>
+</html>
+)rawliteral";
+  server.send_P(200, "text/html", HTML);
+}
+
 void setup() {
-  // Start Serial Monitor at 115200 baud (standard speed for ESP8266)
   Serial.begin(115200);
-  delay(100);
+  Wire.begin();
+  sampleSensor();
 
-  // Initialize BMP280 at I2C address 0x76 (change to 0x77 if SDO is wired to 3V3)
-  if (!bmp.begin(0x76)) {
-    Serial.println(F("Could not find a valid BMP280 sensor! Check wiring and 0x76/0x77 address."));
-  }
-
-  Serial.print(F("Connecting to Wi-Fi: "));
-  Serial.println(ssid);
-
-  // Connect ESP8266 to your Wi-Fi router
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
   WiFi.begin(ssid, password);
-
-  // Wait until Wi-Fi connection succeeds
+  Serial.print(F("Connecting to Wi-Fi"));
   while (WiFi.status() != WL_CONNECTED) {
-    delay(1000);
-    Serial.print(".");
+    delay(500);
+    Serial.print('.');
+  }
+  Serial.printf("\n[WIFI] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
+
+  if (MDNS.begin("bmp280station")) {
+    Serial.println(F("[mDNS] http://bmp280station.local"));
   }
 
-  Serial.println();
-  Serial.println(F("Wi-Fi connected!"));
-  Serial.print(F("Open this IP in your browser -> http://"));
-  Serial.println(WiFi.localIP());
-
-  // Map URL routes to handler functions
-  server.on("/", handle_OnConnect);    // Main webpage
-  server.onNotFound(handle_NotFound);  // 404 page for unknown URLs
-
-  // Start serving web requests
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/api/telemetry", HTTP_GET, handleTelemetryJson);
+  server.onNotFound([]() { server.send(404, "text/plain", "Not found"); });
   server.begin();
-  Serial.println(F("HTTP server started."));
 }
 
 void loop() {
-  // Continuously listen for and respond to incoming browser requests
+  unsigned long now = millis();
+  if (now - lastSampleAt >= 2000UL) {
+    lastSampleAt = now;
+    sampleSensor();
+  }
+  if (now - lastWifiCheckAt >= 10000UL) {
+    lastWifiCheckAt = now;
+    if (WiFi.status() != WL_CONNECTED) WiFi.reconnect();
+  }
+  MDNS.update();
   server.handleClient();
-}
-
-// Called whenever someone visits http://<ESP8266_IP>/
-void handle_OnConnect() {
-  temperature = bmp.readTemperature();              // Read temperature in Celsius
-  pressure = bmp.readPressure() / 100.0F;           // Convert Pascals to hectopascals (hPa)
-  altitude = bmp.readAltitude(SEALEVELPRESSURE_HPA); // Estimate altitude in meters
-
-  // Send HTTP 200 OK with the generated HTML dashboard
-  server.send(200, "text/html", SendHTML(temperature, pressure, altitude));
-}
-
-// Called for any unrecognized URL path
-void handle_NotFound() {
-  server.send(404, "text/plain", "Not found");
-}
-
-// Builds the responsive HTML + CSS + SVG weather dashboard page
-String SendHTML(float temperature, float pressure, float altitude) {
-  String ptr = "<!DOCTYPE html>";
-  ptr += "<html>";
-  ptr += "<head>";
-  ptr += "<title>ESP8266 Weather Station</title>";
-  ptr += "<meta name='viewport' content='width=device-width, initial-scale=1.0'>";
-  ptr += "<link href='https://fonts.googleapis.com/css?family=Open+Sans:300,400,600' rel='stylesheet'>";
-  ptr += "<style>";
-  ptr += "html { font-family: 'Open Sans', sans-serif; display: block; margin: 0px auto; text-align: center; color: #444444;}";
-  ptr += "body { margin: 0px; }";
-  ptr += "h1 { margin: 50px auto 30px; }";
-  ptr += ".side-by-side { display: table-cell; vertical-align: middle; position: relative; }";
-  ptr += ".text { font-weight: 600; font-size: 19px; width: 200px; }";
-  ptr += ".reading { font-weight: 300; font-size: 50px; padding-right: 25px; }";
-  ptr += ".temperature .reading { color: #F29C1F; }";
-  ptr += ".humidity .reading { color: #3B97D3; }";
-  ptr += ".pressure .reading { color: #26B99A; }";
-  ptr += ".altitude .reading { color: #955BA5; }";
-  ptr += ".superscript { font-size: 17px; font-weight: 600; position: absolute; top: 10px; }";
-  ptr += ".data { padding: 10px; }";
-  ptr += ".container { display: table; margin: 0 auto; }";
-  ptr += ".icon { width: 65px; }";
-  ptr += "</style>";
-  ptr += "</head>";
-  ptr += "<body>";
-  ptr += "<h1>BMP280 ESP8266 Weather Station</h1>";
-  ptr += "<div class='container'>";
-
-  // Temperature card
-  ptr += "<div class='data temperature'>";
-  ptr += "<div class='side-by-side icon'>";
-  ptr += "<svg enable-background='new 0 0 19.438 54.003' height='54.003px' viewBox='0 0 19.438 54.003' width='19.438px' xmlns='http://www.w3.org/2000/svg'><g><path d='M11.976,8.82v-2h4.084V6.063C16.06,2.715,13.345,0,9.996,0H9.313C5.965,0,3.252,2.715,3.252,6.063v30.982C1.261,38.825,0,41.403,0,44.286c0,5.367,4.351,9.718,9.719,9.718c5.368,0,9.719-4.351,9.719-9.718c0-2.943-1.312-5.574-3.378-7.355V18.436h-3.914v-2h3.914v-2.808h-4.084v-2h4.084V8.82H11.976z M15.302,44.833c0,3.083-2.5,5.583-5.583,5.583s-5.583-2.5-5.583-5.583c0-2.279,1.368-4.236,3.326-5.104V24.257C7.462,23.01,8.472,22,9.719,22s2.257,1.01,2.257,2.257V39.73C13.934,40.597,15.302,42.554,15.302,44.833z' fill='#F29C21'/></g></svg>";
-  ptr += "</div>";
-  ptr += "<div class='side-by-side text'>Temperature</div>";
-  ptr += "<div class='side-by-side reading'>" + String((int)temperature) + "<span class='superscript'>&deg;C</span></div>";
-  ptr += "</div>";
-
-  // Pressure card
-  ptr += "<div class='data pressure'>";
-  ptr += "<div class='side-by-side icon'>";
-  ptr += "<svg enable-background='new 0 0 29.235 40.64' height='40.64px' viewBox='0 0 29.235 40.64' width='29.235px' xmlns='http://www.w3.org/2000/svg'><path d='M14.618,0C14.618,0,0,17.95,0,26.022C0,34.096,6.544,40.64,14.618,40.64s14.617-6.544,14.617-14.617C29.235,17.95,14.618,0,14.618,0z M13.667,37.135c-5.604,0-10.162-4.56-10.162-10.162c0-0.787,0.638-1.426,1.426-1.426c0.787,0,1.425,0.639,1.425,1.426c0,4.031,3.28,7.312,7.311,7.312c0.787,0,1.425,0.638,1.425,1.425C15.093,36.497,14.455,37.135,13.667,37.135z' fill='#3C97D3'/></svg>";
-  ptr += "</div>";
-  ptr += "<div class='side-by-side text'>Pressure</div>";
-  ptr += "<div class='side-by-side reading'>" + String((int)pressure) + "<span class='superscript'>hPa</span></div>";
-  ptr += "</div>";
-
-  // Altitude card
-  ptr += "<div class='data altitude'>";
-  ptr += "<div class='side-by-side icon'>";
-  ptr += "<svg enable-background='new 0 0 58.422 40.639' height='40.639px' viewBox='0 0 58.422 40.639' width='58.422px' xmlns='http://www.w3.org/2000/svg'><g><path d='M58.203,37.754l0.007-0.004L42.09,9.935l-0.001,0.001c-0.356-0.543-0.969-0.902-1.667-0.902c-0.655,0-1.231,0.32-1.595,0.808l-0.011-0.007l-0.039,0.067c-0.021,0.03-0.035,0.063-0.054,0.094L22.78,37.692l0.008,0.004c-0.149,0.28-0.242,0.594-0.242,0.934c0,1.102,0.894,1.995,1.994,1.995v0.015h31.888c1.101,0,1.994-0.893,1.994-1.994C58.422,38.323,58.339,38.024,58.203,37.754z' fill='#955BA5'/><path d='M19.704,38.674l-0.013-0.004l13.544-23.522L25.13,1.156l-0.002,0.001C24.671,0.459,23.885,0,22.985,0c-0.84,0-1.582,0.41-2.051,1.038l-0.016-0.01L20.87,1.114c-0.025,0.039-0.046,0.082-0.068,0.124L0.299,36.851l0.013,0.004C0.117,37.215,0,37.62,0,38.059c0,1.412,1.147,2.565,2.565,2.565v0.015h16.989c-0.091-0.256-0.149-0.526-0.149-0.813C19.405,39.407,19.518,39.019,19.704,38.674z' fill='#955BA5'/></g></svg>";
-  ptr += "</div>";
-  ptr += "<div class='side-by-side text'>Altitude</div>";
-  ptr += "<div class='side-by-side reading'>" + String((int)altitude) + "<span class='superscript'>m</span></div>";
-  ptr += "</div>";
-
-  ptr += "</div>";
-  ptr += "</body>";
-  ptr += "</html>";
-  return ptr;
 }

@@ -1,25 +1,23 @@
 /*
   ==============================================================================
-  PROJECT: Smart Blind Stick v1 (Basic Ultrasonic + Buzzer Version)
+  PROJECT: Smart Blind Stick v1 (Basic Ultrasonic + Proportional Tone Pitch)
   BOARD:   Arduino Uno / Nano
-  LEVEL:   Beginner
+  LEVEL:   Beginner -> Intermediate Audio Proximity Mapping
   ==============================================================================
 
-  HOW IT WORKS:
-  A minimal version of the Smart Blind Stick using only an HC-SR04 ultrasonic
-  sensor and a buzzer. Whenever an obstacle comes closer than 100 cm, the
-  Arduino emits a 1000 Hz warning tone using `tone()`.
+  ENGINEERING HIGHLIGHTS:
+  - 3-Sample Median Filtering: Prevents false beeps from noisy echoes.
+  - Pitch-Mapped Proximity Warning: Buzzer frequency rises smoothly from
+    600 Hz (far, 100 cm) up to 2200 Hz (very close, 15 cm) for intuitive
+    distance awareness using only a single buzzer!
 
   WIRING GUIDE (WHERE TO JOIN EACH WIRE):
   ------------------------------------------------------------------------------
   Component Pin            -> Connect To Arduino Pin
   ------------------------------------------------------------------------------
-  HC-SR04 VCC              -> 5V
-  HC-SR04 GND              -> GND
-  HC-SR04 TRIG             -> Digital Pin 9
-  HC-SR04 ECHO             -> Digital Pin 10
-  Passive/Active Buzzer(+) -> Digital Pin 8
-  Passive/Active Buzzer(-) -> GND
+  HC-SR04 VCC / GND        -> 5V / GND
+  HC-SR04 TRIG / ECHO      -> Digital Pin 9 / Digital Pin 10
+  Buzzer (+) / (-)         -> Digital Pin 8 / GND
   ------------------------------------------------------------------------------
 
   REQUIRED LIBRARIES:
@@ -27,50 +25,57 @@
   ==============================================================================
 */
 
-const int trigPin = 9;   // Ultrasonic sensor Trigger pin
-const int echoPin = 10;  // Ultrasonic sensor Echo pin
-const int buzzerPin = 8; // Buzzer output pin
+const uint8_t TRIG_PIN = 9;
+const uint8_t ECHO_PIN = 10;
+const uint8_t BUZZER_PIN = 8;
+
+int pingSingleCm() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  unsigned long duration = pulseIn(ECHO_PIN, HIGH, 20000UL);
+  if (duration == 0) return -1;
+  int cm = (int)((duration * 0.0343f) / 2.0f);
+  return (cm >= 2 && cm <= 300) ? cm : -1;
+}
+
+int pingMedian3Cm() {
+  int a = pingSingleCm(); delay(6);
+  int b = pingSingleCm(); delay(6);
+  int c = pingSingleCm();
+  if (a < 0) a = 999;
+  if (b < 0) b = 999;
+  if (c < 0) c = 999;
+  int med = max(min(a, b), min(max(a, b), c));
+  return (med >= 998) ? -1 : med;
+}
 
 void setup() {
-  // Start Serial Monitor at 9600 baud
   Serial.begin(9600);
-
-  // Set pin directions
-  pinMode(trigPin, OUTPUT);
-  pinMode(echoPin, INPUT);
-  pinMode(buzzerPin, OUTPUT);
-
-  Serial.println(F("Smart Blind Stick v1 (Basic) Ready!"));
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  Serial.println(F("[INIT] Smart Blind Stick v1 (Pitch-Mapped) Ready."));
 }
 
 void loop() {
-  long duration, distance;
+  int distance = pingMedian3Cm();
 
-  // 1. Trigger a 10-microsecond ultrasonic pulse
-  digitalWrite(trigPin, LOW);
-  delayMicroseconds(2);
-  digitalWrite(trigPin, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(trigPin, LOW);
-
-  // 2. Measure the round-trip echo travel time in microseconds
-  duration = pulseIn(echoPin, HIGH);
-
-  // 3. Calculate distance in centimeters
-  distance = duration * 0.034 / 2;
-
-  // 4. Print distance to the Serial Monitor
   Serial.print(F("Distance: "));
   Serial.print(distance);
   Serial.println(F(" cm"));
 
-  // 5. Sound a 1000 Hz beep for 500ms if an obstacle is closer than 100 cm
   if (distance > 0 && distance < 100) {
-    tone(buzzerPin, 1000, 500); // tone(pin, frequency_Hz, duration_ms)
+    int clamped = constrain(distance, 15, 100);
+    // Closer obstacles produce higher-pitched warning tones (2200 Hz vs 600 Hz)
+    int freqHz = map(clamped, 15, 100, 2200, 600);
+    tone(BUZZER_PIN, freqHz, 120);
   } else {
-    noTone(buzzerPin);          // Ensure buzzer stays silent when path is clear
+    noTone(BUZZER_PIN);
   }
 
-  // Wait 500ms between checks to prevent rapid continuous beeping
-  delay(500);
+  delay(150);
 }

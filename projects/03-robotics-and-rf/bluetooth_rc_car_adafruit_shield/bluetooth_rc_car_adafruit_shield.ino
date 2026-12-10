@@ -1,190 +1,125 @@
 /*
   ==============================================================================
-  PROJECT: Bluetooth RC Car (Adafruit Motor Shield v1 Edition)
+  PROJECT: Bluetooth RC Car (100Hz Ramped AFMotor Shield + Failsafe Watchdog)
   BOARD:   Arduino Uno / Mega + L293D Adafruit Motor Shield v1
-  LEVEL:   Beginner
+  LEVEL:   Intermediate Robotics Control (4WD Differential Drive)
   ==============================================================================
 
-  HOW IT WORKS:
-  An HC-05 Bluetooth module receives single-character movement commands from
-  a smartphone Bluetooth RC Controller app at 9600 baud. The Arduino drives 4 DC
-  motors through the stacked L293D Motor Shield (M1-M4) to move forward,
-  backward, spin left/right, or curve diagonally (I, J, K, M).
+  ENGINEERING HIGHLIGHTS:
+  - 100 Hz Smooth Velocity Ramping: Gradually ramps left/right motor PWM instead
+    of slamming all 4 motors at full current simultaneously.
+  - 2-Second Bluetooth Link-Loss Failsafe: Stops the rover safely if the phone
+    app disconnects or drives out of range!
+  - Variable Speed Presets ('0'-'9') + Curved Differential Steering ('I','J','K','M').
 
   WIRING GUIDE (WHERE TO JOIN EACH WIRE):
   ------------------------------------------------------------------------------
   Component Pin            -> Connect To Arduino / Motor Shield
   ------------------------------------------------------------------------------
   Motor Shield             -> Stack directly on top of Arduino Uno
-  Left Rear / Front Motors -> Shield M1 & M2 screw terminals
-  Right Rear / Front Motors-> Shield M3 & M4 screw terminals
-  External Motor Battery   -> Shield EXT_PWR (+ and -) screw terminals (7-12V)
-  HC-05 VCC                -> Shield 5V header
-  HC-05 GND                -> Shield GND header
-  HC-05 TX                 -> Arduino Pin 0 (RX)  [Disconnect while uploading!]
-  HC-05 RX                 -> Arduino Pin 1 (TX)  [Use 1k+2k voltage divider to 3.3V]
+  Left Motors (x2)         -> Shield M1 & M2 screw terminals
+  Right Motors (x2)        -> Shield M3 & M4 screw terminals
+  External Battery (7-12V) -> Shield EXT_PWR (+ and -) screw terminals
+  HC-05 VCC / GND          -> 5V / GND
+  HC-05 TX / RX            -> Arduino D0 (RX) / D1 (TX) [Unplug during upload!]
   ------------------------------------------------------------------------------
-  BLUETOOTH COMMANDS:
-  - 'F' = Forward      | 'B' = Backward
-  - 'L' = Spin Left    | 'R' = Spin Right
-  - 'J' = Forward-Left | 'I' = Forward-Right
-  - 'M' = Back-Left    | 'K' = Back-Right
-  - 'T' = Stop all motors
 
   REQUIRED LIBRARIES (Install from Arduino Library Manager):
   - Adafruit Motor Shield library (v1 - AFMotor)
   ==============================================================================
 */
 
-#include <AFMotor.h> // Adafruit Motor Shield v1 library for L293D motor channels M1-M4
+#include <AFMotor.h>
 
-// Create 4 DC motor objects on channels 1, 2, 3, 4 running at 1 kHz PWM frequency
-AF_DCMotor motor1(1, MOTOR12_1KHZ); // Left Motor 1
-AF_DCMotor motor2(2, MOTOR12_1KHZ); // Left Motor 2
-AF_DCMotor motor3(3, MOTOR34_1KHZ); // Right Motor 1
-AF_DCMotor motor4(4, MOTOR34_1KHZ); // Right Motor 2
+AF_DCMotor motor1(1, MOTOR12_1KHZ); // Left Front/Rear
+AF_DCMotor motor2(2, MOTOR12_1KHZ);
+AF_DCMotor motor3(3, MOTOR34_1KHZ); // Right Front/Rear
+AF_DCMotor motor4(4, MOTOR34_1KHZ);
 
-int commandChar;     // Stores the latest single character received from Bluetooth
-int motorSpeed = 255; // Motor PWM speed (0 = stopped, 255 = full speed)
+const unsigned long CONTROL_PERIOD_MS = 10UL;   // 100 Hz control tick
+const unsigned long FAILSAFE_TIMEOUT_MS = 2000UL; // 2s Bluetooth watchdog
+const int RAMP_STEP = 18;
 
-void setup() {
-  // Start Serial communication at 9600 baud (default baud rate of HC-05 module)
-  Serial.begin(9600);
+int maxSpeed = 255;
+int targetLeft = 0, targetRight = 0;
+int currentLeft = 0, currentRight = 0;
+
+bool btActive = false;
+unsigned long lastCmdTime = 0;
+unsigned long lastTickTime = 0;
+
+int slewToward(int current, int target) {
+  if (current < target) return min(target, current + RAMP_STEP);
+  if (current > target) return max(target, current - RAMP_STEP);
+  return current;
 }
 
-void loop() {
-  // Check if at least 1 byte has arrived from the HC-05 Bluetooth module
-  if (Serial.available() > 0) {
-    commandChar = Serial.read(); // Read the incoming command character
-
-    Stop(); // Briefly release motors before switching direction
-
-    if (commandChar == 'F') {
-      forward();
-    } else if (commandChar == 'B') {
-      back();
-    } else if (commandChar == 'L') {
-      left();
-    } else if (commandChar == 'R') {
-      right();
-    } else if (commandChar == 'I') {
-      topright();
-    } else if (commandChar == 'J') {
-      topleft();
-    } else if (commandChar == 'K') {
-      bottomright();
-    } else if (commandChar == 'M') {
-      bottomleft();
-    } else if (commandChar == 'T') {
-      Stop();
-    }
+void driveSide(AF_DCMotor &mA, AF_DCMotor &mB, int signedSpeed) {
+  if (signedSpeed > 0) {
+    mA.setSpeed(signedSpeed); mA.run(FORWARD);
+    mB.setSpeed(signedSpeed); mB.run(FORWARD);
+  } else if (signedSpeed < 0) {
+    mA.setSpeed(-signedSpeed); mA.run(BACKWARD);
+    mB.setSpeed(-signedSpeed); mB.run(BACKWARD);
+  } else {
+    mA.setSpeed(0); mA.run(RELEASE);
+    mB.setSpeed(0); mB.run(RELEASE);
   }
 }
 
-// Drive all 4 motors forward at full configured speed
-void forward() {
-  motor1.setSpeed(motorSpeed);
-  motor1.run(FORWARD);
-  motor2.setSpeed(motorSpeed);
-  motor2.run(FORWARD);
-  motor3.setSpeed(motorSpeed);
-  motor3.run(FORWARD);
-  motor4.setSpeed(motorSpeed);
-  motor4.run(FORWARD);
+void processCommand(char cmd) {
+  switch (cmd) {
+    case 'F': targetLeft = maxSpeed;       targetRight = maxSpeed;       break;
+    case 'B': targetLeft = -maxSpeed;      targetRight = -maxSpeed;      break;
+    case 'L': targetLeft = -maxSpeed;      targetRight = maxSpeed;       break;
+    case 'R': targetLeft = maxSpeed;       targetRight = -maxSpeed;      break;
+    case 'J': targetLeft = maxSpeed;       targetRight = maxSpeed / 3;   break;
+    case 'I': targetLeft = maxSpeed / 3;   targetRight = maxSpeed;       break;
+    case 'M': targetLeft = -maxSpeed;      targetRight = -maxSpeed / 3;  break;
+    case 'K': targetLeft = -maxSpeed / 3;  targetRight = -maxSpeed;      break;
+    case 'S':
+    case 'T': targetLeft = 0;              targetRight = 0;              break;
+
+    case '0': maxSpeed = 0;   break;
+    case '1': maxSpeed = 28;  break;
+    case '2': maxSpeed = 56;  break;
+    case '3': maxSpeed = 85;  break;
+    case '4': maxSpeed = 113; break;
+    case '5': maxSpeed = 141; break;
+    case '6': maxSpeed = 170; break;
+    case '7': maxSpeed = 198; break;
+    case '8': maxSpeed = 226; break;
+    case '9': maxSpeed = 255; break;
+  }
 }
 
-// Drive all 4 motors in reverse
-void back() {
-  motor1.setSpeed(motorSpeed);
-  motor1.run(BACKWARD);
-  motor2.setSpeed(motorSpeed);
-  motor2.run(BACKWARD);
-  motor3.setSpeed(motorSpeed);
-  motor3.run(BACKWARD);
-  motor4.setSpeed(motorSpeed);
-  motor4.run(BACKWARD);
+void setup() {
+  Serial.begin(9600);
+  driveSide(motor1, motor2, 0);
+  driveSide(motor3, motor4, 0);
 }
 
-// Tank-turn left: left side spins backward while right side spins forward
-void left() {
-  motor1.setSpeed(motorSpeed);
-  motor1.run(BACKWARD);
-  motor2.setSpeed(motorSpeed);
-  motor2.run(BACKWARD);
-  motor3.setSpeed(motorSpeed);
-  motor3.run(FORWARD);
-  motor4.setSpeed(motorSpeed);
-  motor4.run(FORWARD);
-}
+void loop() {
+  unsigned long now = millis();
 
-// Tank-turn right: left side spins forward while right side spins backward
-void right() {
-  motor1.setSpeed(motorSpeed);
-  motor1.run(FORWARD);
-  motor2.setSpeed(motorSpeed);
-  motor2.run(FORWARD);
-  motor3.setSpeed(motorSpeed);
-  motor3.run(BACKWARD);
-  motor4.setSpeed(motorSpeed);
-  motor4.run(BACKWARD);
-}
+  while (Serial.available() > 0) {
+    btActive = true;
+    lastCmdTime = now;
+    processCommand((char)Serial.read());
+  }
 
-// Gentle curve forward-left: slow down the right-side motors relative to left
-void topleft() {
-  motor1.setSpeed(motorSpeed);
-  motor1.run(FORWARD);
-  motor2.setSpeed(motorSpeed);
-  motor2.run(FORWARD);
-  motor3.setSpeed(motorSpeed / 3.1);
-  motor3.run(FORWARD);
-  motor4.setSpeed(motorSpeed / 3.1);
-  motor4.run(FORWARD);
-}
+  // Failsafe auto-stop if Bluetooth link drops
+  if (btActive && (now - lastCmdTime > FAILSAFE_TIMEOUT_MS)) {
+    btActive = false;
+    targetLeft = 0;
+    targetRight = 0;
+  }
 
-// Gentle curve forward-right: slow down the left-side motors relative to right
-void topright() {
-  motor1.setSpeed(motorSpeed / 3.1);
-  motor1.run(FORWARD);
-  motor2.setSpeed(motorSpeed / 3.1);
-  motor2.run(FORWARD);
-  motor3.setSpeed(motorSpeed);
-  motor3.run(FORWARD);
-  motor4.setSpeed(motorSpeed);
-  motor4.run(FORWARD);
-}
-
-// Gentle curve backward-left
-void bottomleft() {
-  motor1.setSpeed(motorSpeed);
-  motor1.run(BACKWARD);
-  motor2.setSpeed(motorSpeed);
-  motor2.run(BACKWARD);
-  motor3.setSpeed(motorSpeed / 3.1);
-  motor3.run(BACKWARD);
-  motor4.setSpeed(motorSpeed / 3.1);
-  motor4.run(BACKWARD);
-}
-
-// Gentle curve backward-right
-void bottomright() {
-  motor1.setSpeed(motorSpeed / 3.1);
-  motor1.run(BACKWARD);
-  motor2.setSpeed(motorSpeed / 3.1);
-  motor2.run(BACKWARD);
-  motor3.setSpeed(motorSpeed);
-  motor3.run(BACKWARD);
-  motor4.setSpeed(motorSpeed);
-  motor4.run(BACKWARD);
-}
-
-// Coast all 4 motors to a stop
-void Stop() {
-  motor1.setSpeed(0);
-  motor1.run(RELEASE);
-  motor2.setSpeed(0);
-  motor2.run(RELEASE);
-  motor3.setSpeed(0);
-  motor3.run(RELEASE);
-  motor4.setSpeed(0);
-  motor4.run(RELEASE);
+  if (now - lastTickTime >= CONTROL_PERIOD_MS) {
+    lastTickTime = now;
+    currentLeft = slewToward(currentLeft, targetLeft);
+    currentRight = slewToward(currentRight, targetRight);
+    driveSide(motor1, motor2, currentLeft);
+    driveSide(motor3, motor4, currentRight);
+  }
 }

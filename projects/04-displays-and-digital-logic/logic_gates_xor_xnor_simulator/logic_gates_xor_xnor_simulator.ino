@@ -1,78 +1,110 @@
 /*
   ==============================================================================
-  PROJECT: Interactive Digital Logic Gates Simulator (XOR & XNOR)
+  PROJECT: Digital Logic Gates Simulator (Debounced XOR/XNOR + Live Telemetry)
   BOARD:   Arduino Uno / Nano
-  LEVEL:   Beginner
+  LEVEL:   Beginner -> Intermediate Digital Logic Instrumentation
   ==============================================================================
 
-  HOW IT WORKS:
-  Demonstrates digital boolean logic gates in hardware using pushbuttons as
-  binary inputs (0 = unpressed, 1 = pressed) and LEDs as outputs:
-  - XOR Gate  (A ^ B): LED turns ON only when A and B are DIFFERENT (0,1 or 1,0).
-  - XNOR Gate !(C ^ D): LED turns ON only when C and D are IDENTICAL (0,0 or 1,1).
+  ENGINEERING HIGHLIGHTS:
+  - Per-Channel 25 ms Debouncing: Prevents mechanical button contact bounce
+    from causing microsecond LED flicker.
+  - Event-Driven Truth-Table Telemetry: Logs the exact boolean equation
+    (`XOR: A=1 ^ B=0 => Y=1 | XNOR: !(C=0 ^ D=0) => Y=1`) in Serial Monitor
+    whenever any input changes state.
 
   WIRING GUIDE (WHERE TO JOIN EACH WIRE):
   ------------------------------------------------------------------------------
   Component Pin            -> Connect To Arduino Pin
   ------------------------------------------------------------------------------
-  XOR Input Button A       -> Digital Pin 5 <-> GND (INPUT_PULLUP)
-  XOR Input Button B       -> Digital Pin 4 <-> GND (INPUT_PULLUP)
-  XNOR Input Button C      -> Digital Pin 2 <-> GND (INPUT_PULLUP)
-  XNOR Input Button D      -> Digital Pin 3 <-> GND (INPUT_PULLUP)
-  XOR Output LED (+)       -> Digital Pin 6 (via a 220 Ohm resistor)
-  XOR Output LED (-)       -> GND
-  XNOR Output LED (+)      -> Digital Pin 7 (via a 220 Ohm resistor)
-  XNOR Output LED (-)      -> GND
+  XOR Input Button A / B   -> Digital Pin 5 / Pin 4 <-> GND (INPUT_PULLUP)
+  XNOR Input Button C / D  -> Digital Pin 2 / Pin 3 <-> GND (INPUT_PULLUP)
+  XOR Output LED (+)       -> Digital Pin 6 (via 220 Ohm resistor) -> GND
+  XNOR Output LED (+)      -> Digital Pin 7 (via 220 Ohm resistor) -> GND
   ------------------------------------------------------------------------------
-  Note: No external pull-up/pull-down resistors are needed for the buttons
-  because we enable the Arduino's built-in `INPUT_PULLUP` resistors!
 
   REQUIRED LIBRARIES:
   None (uses built-in Arduino functions only).
   ==============================================================================
 */
 
-// Input button pins for the XOR gate
-const int btnXOR1 = 5;
-const int btnXOR2 = 4;
+const uint8_t BTN_XOR_A = 5;
+const uint8_t BTN_XOR_B = 4;
+const uint8_t BTN_XNOR_C = 2;
+const uint8_t BTN_XNOR_D = 3;
+const uint8_t LED_XOR = 6;
+const uint8_t LED_XNOR = 7;
 
-// Input button pins for the XNOR gate
-const int btnXNOR1 = 2;
-const int btnXNOR2 = 3;
+const unsigned long DEBOUNCE_MS = 25UL;
 
-// Output LED pins showing the logic gate results
-const int ledXOR = 6;
-const int ledXNOR = 7;
+struct DebouncedInput {
+  uint8_t pin;
+  bool lastRaw;
+  bool logicState; // true = pressed (1), false = released (0)
+  unsigned long changedAt;
+};
+
+DebouncedInput inA = {BTN_XOR_A, HIGH, false, 0};
+DebouncedInput inB = {BTN_XOR_B, HIGH, false, 0};
+DebouncedInput inC = {BTN_XNOR_C, HIGH, false, 0};
+DebouncedInput inD = {BTN_XNOR_D, HIGH, false, 0};
+
+// Returns true if the debounced logical state changed
+bool updateInput(DebouncedInput &inp, unsigned long now) {
+  bool raw = digitalRead(inp.pin);
+  if (raw != inp.lastRaw) {
+    inp.lastRaw = raw;
+    inp.changedAt = now;
+  }
+  if (now - inp.changedAt >= DEBOUNCE_MS) {
+    bool active = (raw == LOW); // INPUT_PULLUP: LOW = logic 1
+    if (active != inp.logicState) {
+      inp.logicState = active;
+      return true;
+    }
+  }
+  return false;
+}
+
+void logTruthState(bool xorOut, bool xnorOut) {
+  Serial.print(F("XOR("));
+  Serial.print(inA.logicState); Serial.print(F(","));
+  Serial.print(inB.logicState); Serial.print(F(")="));
+  Serial.print(xorOut);
+  Serial.print(F("  |  XNOR("));
+  Serial.print(inC.logicState); Serial.print(F(","));
+  Serial.print(inD.logicState); Serial.print(F(")="));
+  Serial.println(xnorOut);
+}
 
 void setup() {
-  // Enable internal pull-up resistors: unpressed button = HIGH (1), pressed = LOW (0)
-  pinMode(btnXOR1, INPUT_PULLUP);
-  pinMode(btnXOR2, INPUT_PULLUP);
-  pinMode(btnXNOR1, INPUT_PULLUP);
-  pinMode(btnXNOR2, INPUT_PULLUP);
+  Serial.begin(9600);
+  pinMode(BTN_XOR_A, INPUT_PULLUP);
+  pinMode(BTN_XOR_B, INPUT_PULLUP);
+  pinMode(BTN_XNOR_C, INPUT_PULLUP);
+  pinMode(BTN_XNOR_D, INPUT_PULLUP);
+  pinMode(LED_XOR, OUTPUT);
+  pinMode(LED_XNOR, OUTPUT);
 
-  // Set both LED pins as outputs
-  pinMode(ledXOR, OUTPUT);
-  pinMode(ledXNOR, OUTPUT);
+  Serial.println(F("[INIT] Debounced XOR & XNOR Logic Simulator Ready."));
+  digitalWrite(LED_XNOR, HIGH); // 0 XNOR 0 = 1 at startup
+  logTruthState(false, true);
 }
 
 void loop() {
-  // Read button states and invert (!) so: Pressed = true (1), Unpressed = false (0)
-  bool a = !digitalRead(btnXOR1);
-  bool b = !digitalRead(btnXOR2);
-  bool c = !digitalRead(btnXNOR1);
-  bool d = !digitalRead(btnXNOR2);
+  unsigned long now = millis();
 
-  // XOR operation (Exclusive OR): true when inputs differ
-  bool xorResult = a ^ b;
+  bool changed = updateInput(inA, now) |
+                 updateInput(inB, now) |
+                 updateInput(inC, now) |
+                 updateInput(inD, now);
 
-  // XNOR operation (Exclusive NOR): true when inputs match (opposite of XOR)
-  bool xnorResult = !(c ^ d);
+  bool xorResult = inA.logicState ^ inB.logicState;
+  bool xnorResult = !(inC.logicState ^ inD.logicState);
 
-  // Light up each LED according to its boolean logic result (HIGH = 1, LOW = 0)
-  digitalWrite(ledXOR, xorResult);
-  digitalWrite(ledXNOR, xnorResult);
+  digitalWrite(LED_XOR, xorResult ? HIGH : LOW);
+  digitalWrite(LED_XNOR, xnorResult ? HIGH : LOW);
 
-  // Brief delay for stable input polling
-  delay(20);
+  if (changed) {
+    logTruthState(xorResult, xnorResult);
+  }
 }

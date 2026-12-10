@@ -1,23 +1,24 @@
 /*
   ==============================================================================
-  PROJECT: OLED Face ID Lock Animation (64x64 Bitmap Frame Player)
+  PROJECT: OLED Face ID Animation (400kHz Fast I2C + Non-Blocking Frame Pacer)
   BOARD:   Arduino Uno / Nano
-  LEVEL:   Beginner
+  LEVEL:   Beginner -> Intermediate Embedded Graphics Optimization
   ==============================================================================
 
-  HOW IT WORKS:
-  Plays a smooth 28-frame Face ID scan animation on a 128x64 I2C SSD1306 OLED
-  display. Each 64x64 monochrome frame (512 bytes) is stored in Flash memory
-  using `PROGMEM` so it fits comfortably on an Arduino Uno without overflowing RAM.
+  ENGINEERING HIGHLIGHTS:
+  - 400 kHz Fast-Mode I2C Bus (`Wire.setClock(400000)`): Transfers each 1024-byte
+    OLED framebuffer 4x faster than standard 100 kHz I2C, eliminating tearing!
+  - Deterministic Non-Blocking Frame Pacing (`millis()`): Maintains steady
+    ~24 FPS playback (42 ms frame budget) while keeping Serial interactive.
+  - PROGMEM Flash Storage: Stores 28 x 512-byte bitmaps (14 KB) in Flash
+    instead of SRAM so an Arduino Uno with only 2 KB RAM runs smoothly!
 
   WIRING GUIDE (WHERE TO JOIN EACH WIRE):
   ------------------------------------------------------------------------------
   Component Pin            -> Connect To Arduino Uno/Nano Pin
   ------------------------------------------------------------------------------
-  SSD1306 OLED VCC         -> 5V (or 3.3V depending on module)
-  SSD1306 OLED GND         -> GND
-  SSD1306 OLED SDA         -> Analog Pin A4 (I2C Data)
-  SSD1306 OLED SCL         -> Analog Pin A5 (I2C Clock)
+  SSD1306 OLED VCC / GND   -> 5V (or 3.3V) / GND
+  SSD1306 OLED SDA / SCL   -> Analog Pin A4 / Analog Pin A5
   ------------------------------------------------------------------------------
 
   REQUIRED LIBRARIES (Install from Arduino Library Manager):
@@ -26,24 +27,22 @@
   ==============================================================================
 */
 
-#include <Adafruit_GFX.h>     // Core graphics library for bitmap drawing
-#include <Adafruit_SSD1306.h> // Driver for SSD1306 I2C OLED displays
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
 
-#define SCREEN_I2C_ADDR 0x3C // Default I2C address for 128x64 OLED displays
-#define SCREEN_WIDTH 128     // OLED display width in pixels
-#define SCREEN_HEIGHT 64     // OLED display height in pixels
-#define OLED_RST_PIN -1      // -1 means no dedicated Reset pin is used
+#define SCREEN_I2C_ADDR 0x3C
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RST_PIN -1
 
-// Initialize the SSD1306 display over I2C (&Wire)
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RST_PIN);
 
-// Animation parameters (originally generated via wokwi.com/animator, icons by icons8.com)
-#define FRAME_DELAY (42)     // Wait 42ms between frames (~24 FPS)
-#define FRAME_WIDTH (64)     // Width of each bitmap frame in pixels
-#define FRAME_HEIGHT (64)    // Height of each bitmap frame in pixels
-#define FRAME_COUNT (sizeof(frames) / sizeof(frames[0])) // Total frames in the array
+#define FRAME_DELAY_MS (42UL)
+#define FRAME_WIDTH (64)
+#define FRAME_HEIGHT (64)
+#define FRAME_COUNT (sizeof(frames) / sizeof(frames[0]))
 
-// Store all 64x64 bitmap frames in Flash (PROGMEM) instead of SRAM
 const byte PROGMEM frames[][512] = {
   {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,31,240,0,0,15,248,0,0,255,240,0,0,15,255,0,1,255,240,0,0,15,255,128,3,192,0,0,0,0,7,192,3,128,0,0,0,0,1,192,3,128,0,0,0,0,0,192,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,8,0,192,24,0,0,0,0,28,0,224,56,0,0,0,0,28,0,224,56,0,0,0,0,28,0,224,56,0,0,0,0,28,0,224,56,0,0,0,0,28,0,224,56,0,0,0,0,0,0,224,0,0,0,0,0,0,0,224,0,0,0,0,0,0,0,224,0,0,0,0,0,0,0,224,0,0,0,0,0,0,0,224,0,0,0,0,0,0,0,224,0,0,0,0,0,0,1,192,0,0,0,0,0,0,15,192,0,0,0,0,0,0,15,128,0,0,0,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,0,128,1,128,0,96,7,0,1,224,7,128,0,224,7,0,1,254,63,128,0,224,7,0,0,255,254,0,0,224,7,0,0,63,248,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,3,0,0,0,0,0,1,192,3,128,0,0,0,0,1,192,3,224,0,0,0,0,3,192,1,255,240,0,0,15,255,128,0,255,240,0,0,15,255,0,0,31,240,0,0,15,248,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
   {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,31,240,0,0,15,248,0,0,255,240,0,0,15,255,0,1,255,240,0,0,15,255,128,3,192,0,0,0,0,7,192,3,128,0,0,0,0,1,192,3,128,0,0,0,0,0,192,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,8,0,192,24,0,0,0,0,28,0,224,56,0,0,0,0,28,0,224,56,0,0,0,0,28,0,224,56,0,0,0,0,28,0,224,56,0,0,0,0,28,0,224,56,0,0,0,0,0,0,224,0,0,0,0,0,0,0,224,0,0,0,0,0,0,0,224,0,0,0,0,0,0,0,224,0,0,0,0,0,0,0,224,0,0,0,0,0,0,0,224,0,0,0,0,0,0,1,192,0,0,0,0,0,0,15,192,0,0,0,0,0,0,15,128,0,0,0,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,0,128,1,128,0,96,7,0,1,224,7,128,0,224,7,0,1,254,63,128,0,224,7,0,0,255,254,0,0,224,7,0,0,63,248,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,3,0,0,0,0,0,1,192,3,128,0,0,0,0,1,192,3,224,0,0,0,0,3,192,1,255,240,0,0,15,255,128,0,255,240,0,0,15,255,0,0,31,240,0,0,15,248,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
@@ -75,34 +74,39 @@ const byte PROGMEM frames[][512] = {
   {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,31,240,0,0,15,248,0,0,255,240,0,0,15,255,0,1,255,240,0,0,15,255,128,3,192,0,0,0,0,7,192,3,128,0,0,0,0,1,192,3,128,0,0,0,0,0,192,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,8,0,192,24,0,0,0,0,28,0,224,56,0,0,0,0,28,0,224,56,0,0,0,0,28,0,224,56,0,0,0,0,28,0,224,56,0,0,0,0,28,0,224,56,0,0,0,0,0,0,224,0,0,0,0,0,0,0,224,0,0,0,0,0,0,0,224,0,0,0,0,0,0,0,224,0,0,0,0,0,0,0,224,0,0,0,0,0,0,0,224,0,0,0,0,0,0,1,192,0,0,0,0,0,0,15,192,0,0,0,0,0,0,15,128,0,0,0,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,0,128,1,128,0,96,7,0,1,224,7,128,0,224,7,0,1,254,63,128,0,224,7,0,0,255,254,0,0,224,7,0,0,63,248,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,7,0,0,0,0,0,0,224,3,0,0,0,0,0,1,192,3,128,0,0,0,0,1,192,3,224,0,0,0,0,3,192,1,255,240,0,0,15,255,128,0,255,240,0,0,15,255,0,0,31,240,0,0,15,248,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}
 };
 
-int frame = 0; // Tracks which animation frame is currently being displayed
+uint8_t frame = 0;
+unsigned long lastFrameAt = 0;
+bool paused = false;
 
 void setup() {
-  // Start Serial Monitor for optional error reporting
   Serial.begin(9600);
+  Wire.begin();
+  Wire.setClock(400000UL); // 400 kHz Fast I2C for 4x faster OLED updates
 
-  // Initialize OLED display at 0x3C using internal charge pump (SSD1306_SWITCHCAPVCC)
   if (!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_I2C_ADDR)) {
-    Serial.println(F("SSD1306 OLED initialization failed! Check wiring and 0x3C address."));
+    Serial.println(F("[ERR] SSD1306 OLED init failed! Check SDA/SCL and 0x3C."));
     while (true) {
       delay(100);
     }
   }
+  Serial.println(F("[INIT] Face ID OLED Animator Ready (400kHz I2C). Send 'p' to pause/resume."));
 }
 
 void loop() {
-  // Erase the previous frame from the display memory buffer
-  display.clearDisplay();
+  if (Serial.available() > 0) {
+    char c = Serial.read();
+    if (c == 'p' || c == 'P') {
+      paused = !paused;
+      Serial.println(paused ? F("[PAUSED]") : F("[RESUMED]"));
+    }
+  }
 
-  // Draw the current 64x64 frame centered horizontally at x=32, y=0 in white (1)
-  display.drawBitmap(32, 0, frames[frame], FRAME_WIDTH, FRAME_HEIGHT, 1);
-
-  // Push the updated buffer onto the physical OLED screen
-  display.display();
-
-  // Advance to the next frame and wrap back to 0 after the last frame
-  frame = (frame + 1) % FRAME_COUNT;
-
-  // Wait 42ms to control animation playback speed
-  delay(FRAME_DELAY);
+  unsigned long now = millis();
+  if (!paused && (now - lastFrameAt >= FRAME_DELAY_MS)) {
+    lastFrameAt = now;
+    display.clearDisplay();
+    display.drawBitmap(32, 0, frames[frame], FRAME_WIDTH, FRAME_HEIGHT, 1);
+    display.display();
+    frame = (frame + 1) % FRAME_COUNT;
+  }
 }

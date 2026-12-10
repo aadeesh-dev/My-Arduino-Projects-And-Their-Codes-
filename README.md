@@ -3,10 +3,11 @@
 [![Compile All Sketches](https://github.com/aadeesh-dev/My-Arduino-Projects-And-Their-Codes-/actions/workflows/compile-sketches.yml/badge.svg)](https://github.com/aadeesh-dev/My-Arduino-Projects-And-Their-Codes-/actions/workflows/compile-sketches.yml)
 [![Repository Quality Checks](https://github.com/aadeesh-dev/My-Arduino-Projects-And-Their-Codes-/actions/workflows/docs-and-quality.yml/badge.svg)](https://github.com/aadeesh-dev/My-Arduino-Projects-And-Their-Codes-/actions/workflows/docs-and-quality.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Wiki](https://img.shields.io/badge/Docs-Project%20Wiki-brightgreen.svg)](https://github.com/aadeesh-dev/My-Arduino-Projects-And-Their-Codes-/wiki)
+[![Docs](https://img.shields.io/badge/Docs-Wiki%20%26%20Guides-brightgreen.svg)](./docs/wiki/Home.md)
+[![Pages](https://img.shields.io/badge/GitHub%20Pages-Live%20Docs-orange.svg)](https://aadeesh-dev.github.io/My-Arduino-Projects-And-Their-Codes-/)
 
 **Author:** Aadeesh Jain  
-A curated, beginner-friendly collection of **23 Arduino Uno & NodeMCU ESP8266 hardware projects** (26 compilable sketches) organized by domain. Every sketch includes a **pin-by-pin wiring guide** at the top of the file, **line-by-line beginner comments**, and a dedicated project `README.md`.
+A curated, production-grade collection of **23 Arduino Uno & NodeMCU ESP8266 hardware projects** (26 compilable sketches) organized by domain. Built to be **accessible to beginners** (pin-by-pin wiring tables + line-by-line explanations) while implementing **advanced embedded & robotics engineering** under the hood (non-blocking Finite State Machines, Median + EMA DSP filtering, 100 Hz motor slew-rate ramping, CRC-checked RF packets, EEPROM persistence, and JSON REST + mDNS IoT dashboards).
 
 ---
 
